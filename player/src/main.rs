@@ -79,6 +79,10 @@ struct App {
     loop_one: bool,
     /// the clip has reached its end (keep-open holds the last frame)
     eof: bool,
+    /// end-of-clip card closed with × (comes back at the next clip end)
+    card_hidden: bool,
+    /// the last file could not be opened (name shown in the video area until another file plays)
+    bad: Option<String>,
     refract: prism_shell::refract::Refract,
 }
 
@@ -171,6 +175,8 @@ impl App {
             focus_sync: false,
             loop_one: false,
             eof: false,
+            card_hidden: false,
+            bad: None,
             refract: Default::default(),
         };
         let args: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).filter(|p| p.exists()).collect();
@@ -248,6 +254,8 @@ impl App {
         self.pending_resume = self.p.resume.get(&s).copied();
         self.ab = (None, None);
         self.loaded = false;
+        self.bad = None;
+        self.card_hidden = false;
         if let Some(m) = &self.mpv {
             m.command(&["loadfile", &s, "replace"]);
             m.set_flag("pause", false);
@@ -379,7 +387,8 @@ impl App {
         if let Some(m) = &self.mpv {
             m.set_flag("pause", true);
         }
-        let at = format!("{:.3}", self.pos);
+        // from the end-of-clip card: start Studio at the beginning, not on the last frame
+        let at = format!("{:.3}", if self.eof { 0.0 } else { self.pos });
         spawn_studio(&[path.as_os_str().to_owned(), "--at".into(), at.into()]);
         self.toast(t!("กำลังเปิด Prism Studio…"));
     }
@@ -439,6 +448,9 @@ impl App {
                 prism_shell::mpv::Event::FileLoaded => file_loaded = true,
                 prism_shell::mpv::Event::EndFile { error: true, .. } => {
                     self.toast = Some((t!("เปิดไฟล์นี้ไม่ได้").to_string(), Instant::now()));
+                    self.bad = Some(self.list.get(self.idx).and_then(|p| p.file_name()).map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| self.title.clone()));
+                    self.loaded = false;
+                    m.set_flag("pause", true); // Play shows "play", not "pause", while nothing can play
                 }
                 _ => {}
             }
@@ -452,10 +464,12 @@ impl App {
         let eof = self.loaded && m.get_flag("eof-reached").unwrap_or(false);
         if eof && !self.eof {
             ended = true; // rising edge: the clip just finished
+            self.card_hidden = false;
         }
         self.eof = eof;
         if file_loaded {
             self.loaded = true;
+            self.bad = None;
             if let Some(t) = self.pending_resume.take() {
                 m.command(&["seek", &format!("{t}"), "absolute"]);
                 self.toast = Some((t!("เล่นต่อจาก {}", fmt_time(t, false)), Instant::now()));
@@ -680,7 +694,7 @@ impl App {
         {
             let ui = &mut left;
             ui.spacing_mut().item_spacing.x = 2.0;
-            let (pi, pt) = if self.eof && self.paused { ("refresh", t!("เล่นอีกครั้ง (Space)")) } else if self.paused { ("play", t!("เล่น / หยุดชั่วคราว (Space)")) } else { ("pause", t!("เล่น / หยุดชั่วคราว (Space)")) };
+            let (pi, pt) = if self.eof && self.paused { ("refresh", t!("เล่นอีกครั้ง (Space)")) } else if self.paused || !self.loaded { ("play", t!("เล่น / หยุดชั่วคราว (Space)")) } else { ("pause", t!("เล่น / หยุดชั่วคราว (Space)")) };
             if icon_btn_sized(ui, pi, pt, true, 38.0).clicked() {
                 self.toggle_pause();
             }
@@ -1017,6 +1031,60 @@ impl App {
         }
     }
 
+    /// End of clip (stopped on the last frame): play again · next file · edit in Studio.
+    fn end_card(&mut self, ui: &mut Ui, area: Rect) {
+        let next = self.list.get(self.idx + 1).and_then(|p| p.file_name()).map(|n| n.to_string_lossy().to_string());
+        let w: f32 = if next.is_some() { 520.0 } else { 400.0 };
+        let h = if next.is_some() { 112.0 } else { 92.0 };
+        let r = Rect::from_center_size(area.center(), Vec2::new(w.min(area.width() - 24.0).max(200.0), h));
+        glass_strong_paint(ui.painter(), r, 20);
+        ui.painter().text(Pos2::new(r.left() + 20.0, r.top() + 22.0), Align2::LEFT_CENTER, t!("จบคลิปแล้ว"), bold(14.0), ink());
+        let xr = Rect::from_center_size(Pos2::new(r.right() - 22.0, r.top() + 22.0), Vec2::splat(26.0));
+        let mut xu = ui.new_child(egui::UiBuilder::new().max_rect(xr));
+        if icon_btn_sized(&mut xu, "x", t!("ซ่อน (ดูภาพสุดท้าย)"), false, 26.0).clicked() {
+            self.card_hidden = true;
+        }
+        let br = Rect::from_min_max(Pos2::new(r.left() + 16.0, r.top() + 40.0), Pos2::new(r.right() - 16.0, r.top() + 76.0));
+        let mut bu = ui.new_child(egui::UiBuilder::new().max_rect(br).layout(egui::Layout::left_to_right(egui::Align::Center)));
+        bu.spacing_mut().item_spacing.x = 8.0;
+        if pill_sized(&mut bu, Some("refresh"), t!("เล่นอีกครั้ง"), Kind::Primary, 34.0).on_hover_text("Space").clicked() {
+            self.toggle_pause();
+        }
+        if let Some(n) = &next {
+            if pill_sized(&mut bu, Some("next"), t!("ไฟล์ถัดไป"), Kind::Secondary, 34.0).on_hover_text(format!("{n}  (N)")).clicked() {
+                self.next(1);
+            }
+        }
+        if pill_sized(&mut bu, Some("cut"), t!("แก้ไขใน Prism Studio"), Kind::Secondary, 34.0).on_hover_text("Ctrl+E").clicked() {
+            self.open_in_studio();
+        }
+        if let Some(n) = next {
+            let g = one_line(ui, &format!("{} {n}", t!("ถัดไป:")), font(12.0), ink3(), r.width() - 40.0);
+            ui.painter().galley(Pos2::new(r.left() + 20.0, r.top() + 84.0), g, ink3());
+        }
+    }
+
+    /// The file could not be opened: say so where the picture would be, and offer a way on.
+    fn bad_file_card(&mut self, ui: &mut Ui, area: Rect) {
+        let name = self.bad.clone().unwrap_or_default();
+        let r = Rect::from_center_size(area.center(), Vec2::new(540.0_f32.min(area.width() - 24.0).max(200.0), 128.0));
+        glass_strong_paint(ui.painter(), r, 20);
+        ui.painter().circle_filled(Pos2::new(r.left() + 24.0, r.top() + 24.0), 5.0, DANGER);
+        ui.painter().text(Pos2::new(r.left() + 38.0, r.top() + 24.0), Align2::LEFT_CENTER, t!("เปิดไฟล์นี้ไม่ได้"), bold(14.0), ink());
+        let g = one_line(ui, &name, font(12.5), ink2(), r.width() - 40.0);
+        ui.painter().galley(Pos2::new(r.left() + 20.0, r.top() + 40.0), g, ink2());
+        ui.painter().text(Pos2::new(r.left() + 20.0, r.top() + 68.0), Align2::LEFT_CENTER, t!("ไฟล์อาจเสียหาย ดาวน์โหลดไม่ครบ หรือเป็นชนิดที่ไม่รองรับ"), font(12.0), ink3());
+        let br = Rect::from_min_max(Pos2::new(r.left() + 16.0, r.top() + 82.0), Pos2::new(r.right() - 16.0, r.bottom() - 10.0));
+        let mut bu = ui.new_child(egui::UiBuilder::new().max_rect(br).layout(egui::Layout::left_to_right(egui::Align::Center)));
+        bu.spacing_mut().item_spacing.x = 8.0;
+        if self.idx + 1 < self.list.len() && pill_sized(&mut bu, Some("next"), t!("ไฟล์ถัดไป"), Kind::Primary, 32.0).clicked() {
+            self.next(1);
+        }
+        if pill_sized(&mut bu, Some("folder"), t!("เปิดไฟล์อื่น"), Kind::Secondary, 32.0).clicked() {
+            self.open_dialog();
+        }
+    }
+
     fn empty_state(&mut self, ui: &mut Ui, r: Rect) {
         let c = r.center() - Vec2::new(0.0, 60.0);
         logo(ui.painter(), c, 84.0);
@@ -1134,7 +1202,7 @@ impl eframe::App for App {
         // click on video: toggle pause; double-click: fullscreen; wheel: volume
         // (registered before the empty-state buttons so those buttons stay clickable)
         let vresp = ui.interact(video, ui.scope_id().with("video"), Sense::click());
-        if !self.loaded && self.list.is_empty() {
+        if (!self.loaded && self.list.is_empty()) || self.mpv.is_none() {
             self.empty_state(ui, video);
         } else {
             if vresp.double_clicked() {
@@ -1149,6 +1217,11 @@ impl eframe::App for App {
                     self.set_volume(self.vol + if dy > 0.0 { 5.0 } else { -5.0 });
                 }
             }
+        }
+        if self.bad.is_some() && !self.loaded {
+            self.bad_file_card(ui, video);
+        } else if self.loaded && self.eof && self.paused && !self.loop_one && !self.card_hidden && self.ab.0.is_none() {
+            self.end_card(ui, if fs { pic } else { video });
         }
         if fs && !show_ctrl {
             ctx.set_cursor_icon(egui::CursorIcon::None);

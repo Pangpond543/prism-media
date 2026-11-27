@@ -18,3 +18,6 @@
 - **clippy missing** → `rustup component add clippy`.
 - **Test hook PRISM_TEST_EDIT panics on clips shorter than 4 s** (it splits at 4.0 s) → test-only; use a clip ≥ 5 s.
 - **Classic look: a hard-coded `rgba(255,255,255,…)` fill disappears on the white classic panes** → use `field_fill()` / `hover_fill()` / `glass_strong()` from theme.rs (they switch with `classic()`), not literal colours. `PRISM_LOOK` pins the look like `PRISM_THEME` (no disk sync).
+- **Synthetic clicks (PostMessage) land on the wrong widget** → winit/egui takes the pointer position from the real cursor when it sits over our window (log showed pos 593,367 while I posted 480,441) → before trusting a "button does nothing" result, log `pointer.interact_pos()`; repeat until the logged pos matches, or test via a hook.
+- **Updater says "cannot reach GitHub" while the internet works** → GitHub API answers 403 "rate limit exceeded" (60 checks/hour per IP without login; many Prism apps + test sessions share it) → handled as `ratelimit`. A private repo answers 404 → `notfound`.
+- **Export failed with an empty reason** → stderr was read on another thread and the job only slept 50 ms → join the reader thread before building the message.

@@ -7,6 +7,8 @@
 - Full screen: the picture sits at its own aspect over its own light — blurred, bent outward with prism dispersion and a soft edge halo (GPU shader `shell/src/refract.rs`); the control bar is liquid glass refracting the video, same look as Prism Rec's floating bar. Static, no animation.
 - Side panel (Tab) with tabs; "ข้อมูลไฟล์" tab has **register & set as default** (then the user picks Prism Player in Windows *Default apps*).
 - "แก้ไขคลิป / Edit clip" (bottom right) → opens Prism Studio at the current time.
+- **End-of-clip card** (clip stopped at its end, not looping, no A–B): เล่นอีกครั้ง · ไฟล์ถัดไป (only when there is one; name shown) · แก้ไขใน Prism Studio (opens at 0 s). × hides it until the next clip end. Window and full screen.
+- **Can't-open panel**: a file mpv cannot open (damaged, 0 bytes, unsupported) shows its name + "ไฟล์ถัดไป" / "เปิดไฟล์อื่น" in the video area until another file plays.
 
 ## Prism Studio (`studio/src/`)
 - Library + live preview (mpv with lavfi filter chain) + timeline: split, trim handles, reorder by drag, undo/redo, speed, reverse, volume, fades.
@@ -24,3 +26,4 @@ Prism glass theme, TH/EN, appearance menu on the moon/sun button (Light/Dark + G
 - Export never overwrites an input file; failed/cancelled export removes its partial file; project save is atomic; opening a project warns about missing source files.
 - AI background removal falls back to CPU if the GPU run fails mid-way.
 - Both apps log panics to `%APPDATA%\Prism Media\crash.log`.
+- Studio errors are plain language (`render::friendly_error`: disk full, no write permission; probe: damaged/unsupported, missing ffmpeg/ffprobe). About: GitHub rate limit (403/429) and not-found/private repo have their own messages.

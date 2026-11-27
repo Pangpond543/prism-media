@@ -102,8 +102,8 @@ pub fn probe(path: &Path) -> Result<Media, String> {
         .args(["-v", "error", "-print_format", "json", "-show_format", "-show_streams"])
         .arg(path)
         .output()
-        .map_err(|e| e.to_string())?;
-    let v: serde_json::Value = serde_json::from_slice(&out.stdout).map_err(|_| "probe failed".to_string())?;
+        .map_err(|e| if e.kind() == std::io::ErrorKind::NotFound { prism_shell::t!("ไม่พบ ffprobe.exe ในโฟลเดอร์ runtime — ลองติดตั้งโปรแกรมใหม่").to_string() } else { e.to_string() })?;
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).map_err(|_| prism_shell::t!("ไฟล์เสียหายหรือไม่รองรับ").to_string())?;
     let mut m = Media { path: path.to_path_buf(), ..Default::default() };
     let e = ext_of(path);
     m.is_image = IMAGE_EXT.contains(&e.as_str());
@@ -150,7 +150,7 @@ pub fn probe(path: &Path) -> Result<Media, String> {
         m.has_audio = false;
     }
     if !m.has_video && !m.has_audio {
-        return Err("no streams".into());
+        return Err(prism_shell::t!("ไฟล์เสียหายหรือไม่รองรับ").into());
     }
     if m.dur <= 0.0 {
         m.dur = 1.0;

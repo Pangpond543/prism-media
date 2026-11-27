@@ -179,13 +179,13 @@ impl App {
         while let Some(a) = it.next() {
             let s = a.to_string_lossy().to_string();
             if s == "--at" {
-                at = it.next().and_then(|v| v.to_string_lossy().parse::<f64>().ok());
+                at = it.next().and_then(|v| v.to_string_lossy().parse::<f64>().ok()).filter(|t| t.is_finite() && *t >= 0.0);
             } else if s == "--gif" {
                 to_gif = true;
             } else if s.starts_with("--tab=") {
                 app.tab = s[6..].parse().unwrap_or(0);
             } else {
-                let p = PathBuf::from(&s);
+                let p = PathBuf::from(&a); // keep the raw OS string: lossy text would break odd file names
                 if p.exists() {
                     files.push(p);
                 }

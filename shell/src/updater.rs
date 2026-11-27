@@ -96,6 +96,11 @@ pub fn check(repo: &str, current: &str) -> Result<Check, String> {
     }
     let (code, body) = get(&format!("https://api.github.com/repos/{repo}/releases/latest")).map_err(|_| "network".to_string())?;
     let mut c = Check { current: current.to_string(), ..Default::default() };
+    // 403 / 429 from the API = too many checks from this internet address (60 an hour without a login)
+    let limited = |code: u32| code == 403 || code == 429;
+    if limited(code) {
+        return Err("ratelimit".into());
+    }
     if code == 200 {
         let v: serde_json::Value = serde_json::from_str(&body).map_err(|_| "network".to_string())?;
         c.latest = v["tag_name"].as_str().unwrap_or("").trim_start_matches(['v', 'V']).to_string();
@@ -110,7 +115,7 @@ pub fn check(repo: &str, current: &str) -> Result<Check, String> {
         let (c2, toml) = get(&format!("https://raw.githubusercontent.com/{repo}/HEAD/Cargo.toml")).map_err(|_| "network".to_string())?;
         if c2 == 404 {
             let (c3, _) = get(&format!("https://api.github.com/repos/{repo}")).map_err(|_| "network".to_string())?;
-            return Err(if c3 == 404 { "notfound" } else { "noversion" }.into());
+            return Err(if c3 == 404 { "notfound" } else if limited(c3) { "ratelimit" } else { "noversion" }.into());
         }
         c.latest = toml
             .lines()
@@ -149,7 +154,7 @@ pub fn apply(c: &Check, step: Arc<Mutex<Step>>) -> Result<String, String> {
     std::fs::create_dir_all(&tmp).map_err(|_| "network")?;
     let zip = tmp.join(&name);
     *step.lock().unwrap() = Step::Download(0.0);
-    let mut child = hide(Command::new(curl()).args(["-sL", "--proto", "=https", "-H", "User-Agent: prism-updater", "-o"]).arg(&zip).arg(&url))
+    let mut child = hide(Command::new(curl()).args(["-sfL", "--proto", "=https", "-H", "User-Agent: prism-updater", "-o"]).arg(&zip).arg(&url))
         .spawn()
         .map_err(|_| "network")?;
     loop {

@@ -480,9 +480,10 @@ impl Shell {
                 let why = |r: &str| -> &'static str {
                     match r {
                         "norepo" => t!("ยังไม่ได้ตั้งค่าลิงก์ GitHub — ใส่ชื่อ repository ในไฟล์ prism.config.json"),
-                        "notfound" => t!("ไม่พบ repository นี้บน GitHub"),
+                        "notfound" => t!("ไม่พบ repository นี้บน GitHub — ลิงก์อาจผิด หรือ repository ยังเป็นแบบส่วนตัว (private) จึงตรวจอัปเดตไม่ได้"),
                         "noversion" => t!("repository นี้ยังไม่มีเลขเวอร์ชัน"),
                         "network" => t!("เชื่อมต่อ GitHub ไม่ได้ — ตรวจอินเทอร์เน็ตแล้วลองใหม่"),
+                        "ratelimit" => t!("GitHub จำกัดจำนวนครั้งที่ตรวจได้ต่อชั่วโมง — ลองใหม่ภายหลัง"),
                         "uptodate" => t!("เป็นเวอร์ชันล่าสุดอยู่แล้ว"),
                         "extract" => t!("แตกไฟล์อัปเดตไม่สำเร็จ"),
                         "layout" => t!("ไฟล์อัปเดตมีโครงสร้างไม่ถูกต้อง"),

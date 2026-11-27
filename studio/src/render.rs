@@ -420,19 +420,24 @@ pub fn run(args: Vec<String>, out: PathBuf, total: f64, job: Arc<Mutex<Job>>, ct
             Err(e) => {
                 let mut j = job.lock().unwrap();
                 j.running = false;
-                j.done = Some(Err(e.to_string()));
+                j.done = Some(Err(if e.kind() == std::io::ErrorKind::NotFound {
+                    prism_shell::t!("ไม่พบ ffmpeg.exe ในโฟลเดอร์ runtime — ลองติดตั้งโปรแกรมใหม่").to_string()
+                } else {
+                    e.to_string()
+                }));
                 ctx.request_repaint();
                 return;
             }
         };
         let err_buf = Arc::new(Mutex::new(String::new()));
+        let mut err_reader = None;
         if let Some(mut se) = child.stderr.take() {
             let eb = err_buf.clone();
-            std::thread::spawn(move || {
+            err_reader = Some(std::thread::spawn(move || {
                 let mut s = String::new();
                 let _ = se.read_to_string(&mut s);
                 *eb.lock().unwrap() = s;
-            });
+            }));
         }
         if let Some(so) = child.stdout.take() {
             for line in BufReader::new(so).lines().map_while(Result::ok) {
@@ -454,7 +459,10 @@ pub fn run(args: Vec<String>, out: PathBuf, total: f64, job: Arc<Mutex<Job>>, ct
         let st = child.wait();
         let cancelled = job.lock().unwrap().cancel;
         let ok = st.map(|s| s.success()).unwrap_or(false);
-        std::thread::sleep(std::time::Duration::from_millis(50));
+        // the error text comes from the stderr reader: wait for it, or a failed export shows an empty reason
+        if let Some(h) = err_reader {
+            let _ = h.join();
+        }
         let mut j = job.lock().unwrap();
         j.running = false;
         j.frac = 1.0;
@@ -468,10 +476,26 @@ pub fn run(args: Vec<String>, out: PathBuf, total: f64, job: Arc<Mutex<Job>>, ct
             let _ = std::fs::remove_file(&out);
             let e = err_buf.lock().unwrap().clone();
             let tail: Vec<&str> = e.lines().filter(|l| !l.trim().is_empty()).collect();
-            Err(tail.iter().rev().take(4).rev().cloned().collect::<Vec<_>>().join("\n"))
+            let tail = tail.iter().rev().take(4).rev().cloned().collect::<Vec<_>>().join("\n");
+            Err(match friendly_error(&e) {
+                Some(f) => format!("{f}\n{tail}"),
+                None => tail,
+            })
         });
         ctx.request_repaint();
     });
+}
+
+/// A plain-language first line for the ffmpeg failures people actually hit.
+pub fn friendly_error(stderr: &str) -> Option<&'static str> {
+    let e = stderr.to_ascii_lowercase();
+    if e.contains("no space left") || e.contains("disk full") {
+        Some(prism_shell::t!("พื้นที่ดิสก์เต็ม — ลบไฟล์ที่ไม่ใช้ หรือเลือกบันทึกไปไดรฟ์อื่น"))
+    } else if e.contains("permission denied") || e.contains("access is denied") {
+        Some(prism_shell::t!("บันทึกที่โฟลเดอร์นี้ไม่ได้ (ไม่มีสิทธิ์เขียน หรือไฟล์เปิดค้างอยู่ในโปรแกรมอื่น) — ลองเลือกโฟลเดอร์อื่น"))
+    } else {
+        None
+    }
 }
 
 /// Detect a working hardware H.264 encoder (NVENC / AMF / QSV).

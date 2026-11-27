@@ -396,4 +396,18 @@ pub static APP: &[(&str, &str)] = &[
     ("ทั้งสองโปรแกรม", "Both programs"),
     ("เปิด / ปิดรายการคีย์ลัด", "Show / hide shortcuts"),
     ("สลับโหมดมืด / สว่าง", "Toggle dark / light mode"),
+    // 1.0.1 — Player end-of-clip card + "can't open" panel, Studio plain-language errors
+    ("จบคลิปแล้ว", "End of clip"),
+    ("ซ่อน (ดูภาพสุดท้าย)", "Hide (see the last frame)"),
+    ("เล่นอีกครั้ง", "Play again"),
+    ("ไฟล์ถัดไป", "Next file"),
+    ("แก้ไขใน Prism Studio", "Edit in Prism Studio"),
+    ("ถัดไป:", "Next:"),
+    ("เปิดไฟล์อื่น", "Open another file"),
+    ("ไฟล์อาจเสียหาย ดาวน์โหลดไม่ครบ หรือเป็นชนิดที่ไม่รองรับ", "The file may be damaged, not fully downloaded, or of a type that is not supported"),
+    ("ไฟล์เสียหายหรือไม่รองรับ", "damaged or unsupported file"),
+    ("ไม่พบ ffprobe.exe ในโฟลเดอร์ runtime — ลองติดตั้งโปรแกรมใหม่", "ffprobe.exe is missing from the runtime folder — try reinstalling"),
+    ("ไม่พบ ffmpeg.exe ในโฟลเดอร์ runtime — ลองติดตั้งโปรแกรมใหม่", "ffmpeg.exe is missing from the runtime folder — try reinstalling"),
+    ("พื้นที่ดิสก์เต็ม — ลบไฟล์ที่ไม่ใช้ หรือเลือกบันทึกไปไดรฟ์อื่น", "The disk is full — free some space or save to another drive"),
+    ("บันทึกที่โฟลเดอร์นี้ไม่ได้ (ไม่มีสิทธิ์เขียน หรือไฟล์เปิดค้างอยู่ในโปรแกรมอื่น) — ลองเลือกโฟลเดอร์อื่น", "Cannot save in this folder (no write permission, or the file is open in another program) — try another folder"),
 ];

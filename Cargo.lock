@@ -1566,7 +1566,7 @@ dependencies = [
 
 [[package]]
 name = "prism-player"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "eframe",
  "prism-shell",
@@ -1578,7 +1578,7 @@ dependencies = [
 
 [[package]]
 name = "prism-shell"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "eframe",
  "libloading 0.9.1",
@@ -1589,7 +1589,7 @@ dependencies = [
 
 [[package]]
 name = "prism-studio"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "eframe",
  "ort",

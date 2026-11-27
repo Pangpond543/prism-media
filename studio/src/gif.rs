@@ -717,7 +717,7 @@ impl GifStudio {
         if outp.extension().is_none() {
             outp.set_extension(ext);
         }
-        if outp == m.path {
+        if media::same_file(&outp, &m.path) {
             return Some(t!("ห้ามบันทึกทับไฟล์ต้นฉบับ").to_string());
         }
         // concat list with per-frame durations

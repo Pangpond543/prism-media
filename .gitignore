@@ -1,0 +1,8 @@
+/target
+/app/runtime/*.dll
+/app/runtime/*.exe
+/app/runtime/models/
+/app/*.exe
+/app/runtime/
+*.old.exe
+.claude/

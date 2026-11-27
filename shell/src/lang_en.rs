@@ -1,0 +1,52 @@
+//! English strings keyed by the Thai source text.
+pub static SHELL: &[(&str, &str)] = &[
+    ("มีเวอร์ชันใหม่ v{} — กดเพื่ออัปเดต", "New version v{} — click to update"),
+    ("มีเวอร์ชันใหม่ v{}", "New version v{}"),
+    ("(ตอนนี้ v{})", "(you have v{})"),
+    ("อัปเดต", "Update"),
+    ("ยังไม่ได้ตั้งค่าลิงก์", "Link not set yet"),
+    ("กดเพื่อตรวจว่ามีเวอร์ชันใหม่บน GitHub หรือไม่", "Check whether a newer version is available on GitHub"),
+    ("ใส่ชื่อ repository ในไฟล์ prism.config.json (เช่น \"owner/prism\") เพื่อเปิดใช้การอัปเดต", "Put the repository name in prism.config.json (e.g. \"owner/prism\") to enable updates"),
+    ("เวอร์ชัน", "Version"),
+    ("ผู้พัฒนา", "Author"),
+    ("โมเดล AI ที่สร้าง", "Built with AI model"),
+    ("ตรวจหาอัปเดต", "Check for updates"),
+    ("ยังไม่ได้ตั้งค่าลิงก์ GitHub — ใส่ชื่อ repository ในไฟล์ prism.config.json", "GitHub link not set — put the repository name in prism.config.json"),
+    ("ไม่พบ repository นี้บน GitHub", "This repository was not found on GitHub"),
+    ("repository นี้ยังไม่มีเลขเวอร์ชัน", "This repository has no version number yet"),
+    ("เชื่อมต่อ GitHub ไม่ได้ — ตรวจอินเทอร์เน็ตแล้วลองใหม่", "Cannot reach GitHub — check your internet connection and try again"),
+    ("เป็นเวอร์ชันล่าสุดอยู่แล้ว", "You are on the latest version"),
+    ("แตกไฟล์อัปเดตไม่สำเร็จ", "Could not unpack the update"),
+    ("ไฟล์อัปเดตมีโครงสร้างไม่ถูกต้อง", "The update package has an unexpected layout"),
+    ("ไฟล์ที่ดาวน์โหลดมาไม่ใช่โปรแกรม Prism", "The downloaded package is not Prism"),
+    ("เวอร์ชันใหม่ยังไม่มีไฟล์ติดตั้งสำหรับ Windows", "The new version has no Windows package yet"),
+    ("เกิดข้อผิดพลาดระหว่างอัปเดต", "Something went wrong while updating"),
+    ("กำลังดาวน์โหลด", "Downloading"),
+    ("กำลังแตกไฟล์", "Unpacking"),
+    ("กำลังติดตั้ง", "Installing"),
+    ("กำลังดาวน์โหลด…", "Downloading…"),
+    ("ติดตั้งเวอร์ชัน {} แล้ว — เริ่มโปรแกรมใหม่เพื่อใช้งาน", "Version {} installed — restart Prism to use it"),
+    ("เริ่มโปรแกรมใหม่", "Restart Prism"),
+    ("กำลังตรวจสอบ…", "Checking…"),
+    ("เป็นเวอร์ชันล่าสุดอยู่แล้ว (v{})", "You are on the latest version (v{})"),
+    ("มีเวอร์ชันใหม่ v{} (ตอนนี้ใช้ v{})", "Version v{} is available (you have v{})"),
+    ("อัปเดตเลย", "Update now"),
+    ("ภาษา / Language", "Language / ภาษา"),
+    ("โหมดมืด / สว่าง", "Dark / light mode"),
+    ("หน้าตาโปรแกรม: สว่าง / มืด · แก้ว / คลาสสิก (F11)", "Appearance: light / dark · glass / classic (F11)"),
+    ("ธีม", "Theme"),
+    ("สว่าง", "Light"),
+    ("มืด", "Dark"),
+    ("สไตล์", "Style"),
+    ("แก้ว", "Glass"),
+    ("คลาสสิก", "Classic"),
+    ("คลาสสิก: พื้นเรียบ ไม่มีแสงหักเหหรือแอนิเมชัน ใช้เครื่องน้อยกว่า", "Classic: plain background, no refraction or animation, lighter on your PC"),
+    ("เกี่ยวกับ", "About"),
+    ("ปิด", "Close"),
+];
+
+pub fn extra() -> &'static [(&'static str, &'static str)] {
+    APP
+}
+
+include!("lang_en_app.rs");

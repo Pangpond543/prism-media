@@ -1,0 +1,15 @@
+[package]
+name = "prism-studio"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+prism-shell = { path = "../shell" }
+eframe.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+rfd.workspace = true
+ort = { version = "=2.0.0-rc.10", default-features = false, features = ["load-dynamic", "directml", "std"] }
+
+[build-dependencies]
+winresource = "0.1"

@@ -76,6 +76,7 @@ pub enum Bg {
 pub struct Key {
     pub mode: KeyMode,
     pub color: [u8; 3],
+    /// 1.0.x chromakey settings — kept only so old projects still load (the colour-difference keyer uses tol/soft)
     pub similarity: f32,
     pub blend: f32,
     pub despill: bool,
@@ -83,10 +84,32 @@ pub struct Key {
     pub matte: Option<PathBuf>,
     pub matte_in: f64,
     pub matte_out: f64,
+    /// how far from the screen colour still counts as screen (0..1)
+    pub tol: f32,
+    /// width of the soft edge (0..1)
+    pub soft: f32,
+    /// how strongly green/blue spill on the subject is removed (0..1)
+    pub spill: f32,
+    /// the key colour was picked / detected (not the untouched default)
+    pub picked: bool,
 }
 impl Default for Key {
     fn default() -> Self {
-        Self { mode: KeyMode::None, color: [0, 255, 0], similarity: 0.18, blend: 0.08, despill: true, bg: Bg::Transparent, matte: None, matte_in: 0.0, matte_out: 0.0 }
+        Self {
+            mode: KeyMode::None,
+            color: [0, 255, 0],
+            similarity: 0.18,
+            blend: 0.08,
+            despill: true,
+            bg: Bg::Transparent,
+            matte: None,
+            matte_in: 0.0,
+            matte_out: 0.0,
+            tol: 0.35,
+            soft: 0.25,
+            spill: 0.6,
+            picked: false,
+        }
     }
 }
 impl Key {
@@ -374,6 +397,8 @@ pub struct Project {
     pub clips: Vec<Clip>,
     pub export: ExportOpt,
     pub next_id: u64,
+    /// the advanced editor's timeline (None = never used)
+    pub adv: Option<crate::adv::model::AdvProject>,
 }
 
 impl Project {

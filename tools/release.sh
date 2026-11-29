@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build the file people download from GitHub Releases (Git Bash, from prism-media/):
+# Build the files people download (Portable zip + Setup.exe) from GitHub Releases (Git Bash, from prism-media/):
 #   bash tools/release.sh → %USERPROFILE%\PrismMediaBuild\dist\Prism-Media-<ver>-win-Portable.zip
 # The zip holds one folder "Prism Media" (prism.app.json, both exes, runtime\) — the in-app updater and Prism Hub
 # look for a .zip whose name has "win" / "portable". Also refreshes app\ (the desktop shortcuts) via build.sh.
@@ -16,4 +16,10 @@ cp -r app/runtime "$STAGE/"
 ZIP="$DIST/Prism-Media-$VER-win-Portable.zip"
 rm -f "$ZIP"
 /c/Windows/System32/tar.exe -a -c -f "$(cygpath -w "$ZIP")" -C "$(cygpath -w "$DIST/stage")" "Prism Media"
-ls -l "$ZIP"
+# Setup.exe (installer) from the same staged folder
+SETUP="$DIST/Prism-Media-$VER-Setup.exe"
+rm -f "$SETUP"
+NSIS="${NSIS:-$USERPROFILE/PrismCamBuild/nsis-dl/nsis-3.08}"
+"$NSIS/makensis.exe" -V2 "-DVERSION=$VER" "-DSRC=$(cygpath -w "$STAGE")" "-DOUT=$(cygpath -w "$SETUP")" \
+  "-DICON=$(cygpath -w "$PWD/player/assets/icon.ico")" "$(cygpath -w "$PWD/tools/installer.nsi")"
+ls -l "$ZIP" "$SETUP"

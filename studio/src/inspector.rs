@@ -332,7 +332,12 @@ impl App {
                 mode = KeyMode::Ai;
             }
         });
+        let entered_chroma = mode == KeyMode::Chroma && c.key.mode != KeyMode::Chroma;
         c.key.mode = mode;
+        let mut auto = entered_chroma && !c.key.picked;
+        let mut picking = self.picking;
+        let key_busy = self.key_busy;
+        let mut matte = self.key_matte;
         match mode {
             KeyMode::None => {
                 caption(ui, t!("เลือก \"ฉากเขียว\" สำหรับพื้นหลังสีเดียว (เร็ว ดูผลสด) หรือ \"AI ตัดคน\" สำหรับพื้นหลังทั่วไป"));
@@ -340,31 +345,34 @@ impl App {
             KeyMode::Chroma => {
                 ui.horizontal(|ui| {
                     row_label(ui, t!("สีที่จะลบ"));
-                    color_btn(ui, &mut c.key.color);
-                    if pill(ui, Some("drop"), t!("ดูดสีจากภาพ"), if self.picking { Kind::Primary } else { Kind::Secondary }).clicked() {
-                        self.picking = !self.picking;
+                    if color_btn(ui, &mut c.key.color) {
+                        c.key.picked = true;
+                    }
+                    if pill(ui, Some("drop"), t!("ดูดสีจากภาพ"), if picking { Kind::Primary } else { Kind::Secondary }).on_hover_text(t!("คลิกที่พื้นหลังในพรีวิว (อ่านสีจากภาพต้นฉบับ)")).clicked() {
+                        picking = !picking;
                     }
                 });
-                ui.horizontal(|ui| {
-                    if chip(ui, t!("เขียว"), c.key.color == [0, 255, 0]).clicked() {
-                        c.key.color = [0, 255, 0];
+                ui.horizontal_wrapped(|ui| {
+                    if pill(ui, Some("sparkle"), if key_busy { t!("กำลังหาสี…") } else { t!("หาสีฉากอัตโนมัติ") }, Kind::Ghost).clicked() && !key_busy {
+                        auto = true;
                     }
-                    if chip(ui, t!("ฟ้า"), c.key.color == [0, 71, 187]).clicked() {
-                        c.key.color = [0, 71, 187];
-                    }
-                    if chip(ui, t!("ขาว"), c.key.color == [255, 255, 255]).clicked() {
-                        c.key.color = [255, 255, 255];
-                    }
-                    if chip(ui, t!("ดำ"), c.key.color == [0, 0, 0]).clicked() {
-                        c.key.color = [0, 0, 0];
+                    for (l, col) in [(t!("เขียว"), [52u8, 177, 77]), (t!("ฟ้า"), [0, 71, 187]), (t!("ขาว"), [255, 255, 255]), (t!("ดำ"), [0, 0, 0])] {
+                        if chip(ui, l, c.key.color == col).clicked() {
+                            c.key.color = col;
+                            c.key.picked = true;
+                        }
                     }
                 });
-                slider_row(ui, t!("ความใกล้สี"), &mut c.key.similarity, 0.01..=0.6, "", 3);
-                slider_row(ui, t!("ขอบนุ่ม"), &mut c.key.blend, 0.0..=0.5, "", 3);
+                slider_row(ui, t!("ความใกล้สี"), &mut c.key.tol, 0.0..=1.0, "", 2);
+                slider_row(ui, t!("ขอบนุ่ม"), &mut c.key.soft, 0.0..=1.0, "", 2);
                 check(ui, &mut c.key.despill, t!("ลบสีเขียว/ฟ้าที่สะท้อนบนตัวแบบ"));
-                if self.picking {
+                if c.key.despill {
+                    slider_row(ui, t!("ความแรง"), &mut c.key.spill, 0.0..=1.0, "", 2);
+                }
+                if picking {
                     caption(ui, t!("คลิกบนพรีวิวเพื่อเลือกสีพื้นหลัง (Esc = ยกเลิก)"));
                 }
+                caption(ui, t!("ตัวแบบมีรูโหว่ → ลด \"ความใกล้สี\" · พื้นหลังเหลือเป็นจุด → เพิ่ม · ขอบแข็ง → เพิ่ม \"ขอบนุ่ม\""));
             }
             KeyMode::Ai => {
                 caption(ui, t!("ใช้โมเดล Robust Video Matting ตัดคนออกจากพื้นหลังทีละเฟรม ประมวลผลครั้งเดียวแล้วพรีวิวได้ทันที"));
@@ -404,6 +412,9 @@ impl App {
             }
         }
         if mode != KeyMode::None {
+            if mode == KeyMode::Chroma || c.key.matte.is_some() {
+                check(ui, &mut matte, t!("ดูมาสก์ (ขาว = เก็บไว้ · ดำ = ลบออก)"));
+            }
             ui.add_space(8.0);
             heading(ui, "layers", t!("พื้นหลังใหม่"));
             let mut kind = match &c.key.bg {
@@ -447,7 +458,15 @@ impl App {
                     }
                 }
             }
-            caption(ui, t!("พรีวิวแสดงลายตาราง = ส่วนโปร่งใส · พื้นเบลอ/รูปภาพเห็นผลตอนส่งออก · ส่งออกแบบโปร่งใสได้ด้วย WebM alpha, MOV ProRes, GIF, WebP, APNG"));
+            caption(ui, t!("พรีวิวแสดงลายตาราง = ส่วนโปร่งใส · ส่งออกแบบโปร่งใสได้ด้วย WebM alpha, MOV ProRes, GIF, WebP, APNG"));
+        }
+        if picking != self.picking || matte != self.key_matte {
+            self.live_key.clear();
+        }
+        self.picking = picking && mode == KeyMode::Chroma;
+        self.key_matte = matte;
+        if auto && mode == KeyMode::Chroma && !self.key_busy {
+            self.sample_key(i, None);
         }
     }
 

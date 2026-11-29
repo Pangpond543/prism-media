@@ -16,6 +16,9 @@ pub const MEDIA_EXT: &[&str] = &[
 ];
 const SUB_EXT: &[&str] = &["srt", "ass", "ssa", "vtt", "sub"];
 
+mod thumbs;
+mod winmedia;
+
 #[derive(Serialize, Deserialize, Default)]
 #[serde(default)]
 struct Prefs {
@@ -29,7 +32,96 @@ struct Prefs {
     init: bool,
     /// at the end of a clip: false = stop there (default), true = play the next file in the list
     autonext: bool,
+    /// full screen keeps the old "picture inside its own refracted light" frame (false = picture fills the screen)
+    fs_frame: bool,
+    /// picture quality: 0 balanced (default) · 1 power saver · 2 best
+    quality: u8,
+    /// no light spilling around the picture in the normal window
+    no_ambient: bool,
+    /// equaliser gains (dB): bass · low-mid · mid · presence · treble
+    eq: [f32; 5],
+    /// night mode: loud bangs down, quiet voices up
+    night: bool,
+    /// even out loudness (dynaudnorm)
+    norm: bool,
+    /// clip lengths (for the progress bars of "continue watching")
+    lens: HashMap<String, f64>,
+    /// per file: tracks, subtitle delay, speed
+    files: HashMap<String, FileMem>,
+    /// per folder (a series): track choice, speed, intro / credits
+    folders: HashMap<String, FolderMem>,
+    /// where the mini player was last left: x, y, w, h (points)
+    mini_rect: Option<[f32; 4]>,
 }
+
+#[derive(Serialize, Deserialize, Default, Clone)]
+#[serde(default)]
+struct FileMem {
+    aid: String,
+    sid: String,
+    sub_delay: f32,
+    speed: f64,
+}
+
+/// A track chosen in one episode, matched again in the next one by language + title.
+#[derive(Serialize, Deserialize, Default, Clone, PartialEq)]
+#[serde(default)]
+struct TrackPick {
+    off: bool,
+    lang: String,
+    title: String,
+}
+
+#[derive(Serialize, Deserialize, Default, Clone)]
+#[serde(default)]
+struct FolderMem {
+    audio: Option<TrackPick>,
+    sub: Option<TrackPick>,
+    /// 0 = not set
+    speed: f64,
+    /// intro start / end (seconds)
+    intro: Option<(f64, f64)>,
+    /// credits: this many seconds before the end
+    credits: Option<f64>,
+    /// skip intro / credits by itself (otherwise a "skip" button shows)
+    auto_skip: bool,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Sleep {
+    Off,
+    /// stop when this clip ends
+    End,
+    /// stop at this moment
+    At(Instant, u32),
+}
+
+/// Window geometry kept while the mini player is on.
+#[derive(Clone, Copy)]
+struct MiniRestore {
+    rect: Option<Rect>,
+    maximized: bool,
+    on_top: bool,
+}
+
+/// One card on the start screen.
+struct HomeItem {
+    path: PathBuf,
+    key: String,
+    name: String,
+    pos: Option<f64>,
+    len: Option<f64>,
+}
+
+const EQ_BANDS: [&str; 5] = ["เบส", "กลางต่ำ", "กลาง", "เสียงพูด", "แหลม"];
+const EQ_PRESETS: [(&str, [f32; 5]); 5] = [
+    ("ปกติ", [0.0; 5]),
+    ("เสียงพูดชัด", [-4.0, -2.0, 1.0, 5.0, 1.5]),
+    ("เบสหนัก", [7.0, 3.0, 0.0, 0.0, 1.0]),
+    ("เพลง", [3.0, 1.0, -1.0, 1.5, 3.0]),
+    ("ใส", [-1.0, 0.0, 0.0, 2.5, 5.0]),
+];
+const SLEEP_STEPS: [u32; 6] = [0, 15, 30, 45, 60, 90];
 
 #[derive(Default, Clone, Copy, PartialEq)]
 struct Adjust {
@@ -62,7 +154,6 @@ struct App {
     rotate: i64,
     zoom: f32,
     deint: bool,
-    norm: bool,
     audio_delay: f32,
     sub_delay: f32,
     sub_scale: f32,
@@ -84,6 +175,35 @@ struct App {
     /// the last file could not be opened (name shown in the video area until another file plays)
     bad: Option<String>,
     refract: prism_shell::refract::Refract,
+    thumbs: thumbs::Thumbs,
+    /// seek-bar preview frames of the current file, by slot
+    seek_tex: HashMap<u32, egui::TextureHandle>,
+    seek_asked: std::collections::HashSet<u32>,
+    seek_filled: bool,
+    /// start-screen cards (built when the start screen shows) + their pictures (None = no picture: audio / failed)
+    home: Option<Vec<HomeItem>>,
+    home_tex: HashMap<String, Option<egui::TextureHandle>>,
+    home_asked: std::collections::HashSet<String>,
+    win: Option<winmedia::WinMedia>,
+    hwnd: isize,
+    /// fill the area, cutting the edges off (no black bars) — Z
+    crop: bool,
+    /// mouse zoom: video-pan-x / y
+    pan: (f32, f32),
+    mini: Option<MiniRestore>,
+    sleep: Sleep,
+    intro_done: bool,
+    credits_done: bool,
+    /// the user changed tracks / speed in this file → remember it for the folder too
+    user_tracks: bool,
+    user_speed: bool,
+    /// audio filter chain waiting to be applied (debounced while a slider moves)
+    af_due: Option<Instant>,
+    af_now: String,
+    cover_asked: bool,
+    cover_file: Option<PathBuf>,
+    /// where the picture was drawn last frame (test hooks)
+    last_pic: Rect,
 }
 
 const ASPECTS: [(&str, &str); 7] = [("auto", "-1"), ("16:9", "16:9"), ("4:3", "4:3"), ("21:9", "2.33"), ("1:1", "1:1"), ("9:16", "9:16"), ("2.35:1", "2.35")];
@@ -160,7 +280,6 @@ impl App {
             rotate: 0,
             zoom: 0.0,
             deint: false,
-            norm: false,
             audio_delay: 0.0,
             sub_delay: 0.0,
             sub_scale: 1.0,
@@ -178,7 +297,46 @@ impl App {
             card_hidden: false,
             bad: None,
             refract: Default::default(),
+            thumbs: thumbs::Thumbs::new(cc.egui_ctx.clone()),
+            seek_tex: HashMap::new(),
+            seek_asked: Default::default(),
+            seek_filled: false,
+            home: None,
+            home_tex: HashMap::new(),
+            home_asked: Default::default(),
+            win: None,
+            hwnd: 0,
+            crop: false,
+            pan: (0.0, 0.0),
+            mini: None,
+            sleep: Sleep::Off,
+            intro_done: false,
+            credits_done: false,
+            user_tracks: false,
+            user_speed: false,
+            af_due: None,
+            af_now: String::new(),
+            cover_asked: false,
+            cover_file: None,
+            last_pic: Rect::NOTHING,
         };
+        {
+            use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+            if let Ok(h) = cc.window_handle() {
+                if let RawWindowHandle::Win32(w) = h.as_raw() {
+                    app.hwnd = w.hwnd.get();
+                }
+            }
+        }
+        if app.hwnd != 0 && std::env::var("PRISM_NOWINMEDIA").is_err() {
+            app.win = Some(winmedia::WinMedia::new(app.hwnd, cc.egui_ctx.clone()));
+        }
+        // test hook: draw the full-screen layout inside the window (does not take over the monitor)
+        if std::env::var("PRISM_FSLAYOUT").is_ok() {
+            app.shell.fullscreen = true;
+        }
+        app.apply_quality();
+        app.apply_af();
         let args: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).filter(|p| p.exists()).collect();
         if !args.is_empty() {
             app.open_many(args);
@@ -188,27 +346,122 @@ impl App {
 
     fn save(&mut self) {
         if self.loaded {
-            if let Some(path) = self.list.get(self.idx) {
+            if let Some(path) = self.list.get(self.idx).cloned() {
                 let k = path.to_string_lossy().to_string();
                 if self.dur > 60.0 && self.pos > 10.0 && self.pos < self.dur - 15.0 {
-                    self.p.resume.insert(k, self.pos);
+                    self.p.resume.insert(k.clone(), self.pos);
                 } else {
                     self.p.resume.remove(&k);
                 }
+                if self.dur > 0.0 {
+                    self.p.lens.insert(k.clone(), self.dur);
+                }
+                self.remember(&path, &k);
             }
         }
-        if self.p.resume.len() > 300 {
-            let keys: Vec<String> = self.p.resume.keys().take(self.p.resume.len() - 300).cloned().collect();
-            for k in keys {
-                self.p.resume.remove(&k);
-            }
-        }
+        cap(&mut self.p.resume, 300);
+        cap(&mut self.p.lens, 300);
+        cap(&mut self.p.files, 400);
+        cap(&mut self.p.folders, 200);
         self.p.volume = self.vol;
         settings::save("player.json", &self.p);
     }
 
+    /// Keep this file's tracks / subtitle delay / speed; when the user picked them here, keep them for the folder too.
+    fn remember(&mut self, path: &Path, key: &str) {
+        let Some(m) = &self.mpv else { return };
+        let fm = FileMem {
+            aid: m.get_str("aid").unwrap_or_default(),
+            sid: m.get_str("sid").unwrap_or_default(),
+            sub_delay: self.sub_delay,
+            speed: self.speed,
+        };
+        self.p.files.insert(key.to_string(), fm);
+        if !self.user_tracks && !self.user_speed {
+            return;
+        }
+        let tracks = m.tracks();
+        let folder = folder_key(path);
+        let f = self.p.folders.entry(folder).or_default();
+        if self.user_tracks {
+            let pick = |kind: &str| {
+                tracks.iter().find(|t| t.kind == kind && t.selected).map(|t| TrackPick { off: false, lang: t.lang.clone(), title: t.title.clone() }).unwrap_or(TrackPick { off: true, ..Default::default() })
+            };
+            if tracks.iter().filter(|t| t.kind == "audio").count() > 1 {
+                f.audio = Some(pick("audio"));
+            }
+            if tracks.iter().any(|t| t.kind == "sub") {
+                f.sub = Some(pick("sub"));
+            }
+        }
+        if self.user_speed {
+            f.speed = self.speed;
+        }
+    }
+
+    /// A file just loaded: put back what was remembered for it, or for its folder (the same series).
+    fn recall(&mut self) {
+        let Some(path) = self.list.get(self.idx).cloned() else { return };
+        let Some(m) = &self.mpv else { return };
+        let key = path.to_string_lossy().to_string();
+        self.user_tracks = false;
+        self.user_speed = false;
+        let mut said: Vec<String> = vec![];
+        if let Some(fm) = self.p.files.get(&key).cloned() {
+            if !fm.aid.is_empty() {
+                m.set("aid", &fm.aid);
+            }
+            if !fm.sid.is_empty() {
+                m.set("sid", &fm.sid);
+            }
+            self.sub_delay = fm.sub_delay;
+            self.speed = if fm.speed > 0.0 { fm.speed } else { 1.0 };
+        } else {
+            self.sub_delay = 0.0;
+            self.speed = 1.0;
+            if let Some(f) = self.p.folders.get(&folder_key(&path)).cloned() {
+                let tracks = m.tracks();
+                for (kind, prop, want) in [("audio", "aid", &f.audio), ("sub", "sid", &f.sub)] {
+                    let Some(w) = want else { continue };
+                    if w.off {
+                        if kind == "sub" {
+                            m.set(prop, "no");
+                        }
+                        continue;
+                    }
+                    let of: Vec<_> = tracks.iter().filter(|t| t.kind == kind).collect();
+                    let hit = of
+                        .iter()
+                        .find(|t| t.lang == w.lang && t.title == w.title)
+                        .or_else(|| of.iter().find(|t| !w.lang.is_empty() && t.lang == w.lang))
+                        .or_else(|| of.iter().find(|t| !w.title.is_empty() && t.title == w.title));
+                    if let Some(t) = hit {
+                        if !t.selected {
+                            m.set(prop, &t.id.to_string());
+                            said.push(format!("{} {}", if kind == "audio" { t!("เสียง") } else { t!("คำบรรยาย") }, track_name(t)));
+                        }
+                    }
+                }
+                if f.speed > 0.0 {
+                    self.speed = f.speed;
+                    if (f.speed - 1.0).abs() > 0.001 {
+                        said.push(format!("{} {:.2}×", t!("ความเร็ว"), f.speed));
+                    }
+                }
+            }
+        }
+        m.set_f64("sub-delay", self.sub_delay as f64);
+        m.set_f64("speed", self.speed);
+        self.tracks = m.tracks();
+        if !said.is_empty() {
+            self.toast(format!("{} · {}", t!("ใช้ค่าเดิมของเรื่องนี้"), said.join(" · ")));
+        }
+    }
+
     fn toast(&mut self, s: impl Into<String>) {
-        self.toast = Some((s.into(), Instant::now()));
+        let s = s.into();
+        plog(format!("toast {s}"));
+        self.toast = Some((s, Instant::now()));
     }
 
     fn open_many(&mut self, files: Vec<PathBuf>) {
@@ -256,7 +509,21 @@ impl App {
         self.loaded = false;
         self.bad = None;
         self.card_hidden = false;
+        self.thumbs.new_file();
+        self.seek_tex.clear();
+        self.seek_asked.clear();
+        self.seek_filled = false;
+        self.intro_done = false;
+        self.credits_done = false;
+        self.cover_asked = false;
+        self.home = None;
+        if self.zoom != 0.0 || self.pan != (0.0, 0.0) {
+            self.set_zoom(0.0, (0.0, 0.0));
+        }
         if let Some(m) = &self.mpv {
+            // each file starts from its own default tracks; `recall` then puts back what was remembered
+            m.set("aid", "auto");
+            m.set("sid", "auto");
             m.command(&["loadfile", &s, "replace"]);
             m.set_flag("pause", false);
             m.set("ab-loop-a", "no");
@@ -317,6 +584,7 @@ impl App {
         self.toast(format!("{} {:.0}%", t!("เสียง"), self.vol));
     }
     fn set_speed(&mut self, s: f64) {
+        self.user_speed = true;
         self.speed = (s * 100.0).round() / 100.0;
         self.speed = self.speed.clamp(0.1, 8.0);
         if let Some(m) = &self.mpv {
@@ -326,6 +594,7 @@ impl App {
     }
     fn cycle(&mut self, kind: &str) {
         let Some(m) = &self.mpv else { return };
+        self.user_tracks = true;
         let prop = if kind == "audio" { "aid" } else { "sid" };
         m.command(&["cycle", prop]);
         let cur = m.get_str(prop).unwrap_or_default();
@@ -393,8 +662,260 @@ impl App {
         self.toast(t!("กำลังเปิด Prism Studio…"));
     }
     fn fullscreen(&mut self, ctx: &egui::Context, on: bool) {
+        if on && self.mini.is_some() {
+            self.exit_mini(ctx);
+        }
         self.shell.fullscreen = on;
         ctx.send_viewport_cmd(ViewportCommand::Fullscreen(on));
+    }
+
+    /// Picture shape as shown (display aspect, rotation applied), if there is a picture.
+    fn video_dims(&self) -> Option<(f32, f32)> {
+        let m = self.mpv.as_ref()?;
+        if !self.loaded {
+            return None;
+        }
+        let dw = m.get_i64("video-out-params/dw").or_else(|| m.get_i64("dwidth")).unwrap_or(0) as f32;
+        let dh = m.get_i64("video-out-params/dh").or_else(|| m.get_i64("dheight")).unwrap_or(0) as f32;
+        // rotation (file metadata + R key, mpv sums them) turns the picture sideways: swap its shape
+        let rot = m.get_i64("video-params/rotate").unwrap_or(self.rotate); // already includes the R-key rotation
+        let (dw, dh) = if rot.rem_euclid(180) == 90 { (dh, dw) } else { (dw, dh) };
+        (dw > 0.0 && dh > 0.0).then_some((dw, dh))
+    }
+
+    /// Z: whole picture (bars where the shape differs) ↔ fill the area, cutting the edges off.
+    fn toggle_crop(&mut self) {
+        self.crop = !self.crop;
+        if let Some(m) = &self.mpv {
+            m.set_f64("panscan", if self.crop { 1.0 } else { 0.0 });
+        }
+        self.toast(if self.crop { t!("เต็มพื้นที่ (ตัดขอบ)") } else { t!("เห็นภาพครบ") });
+    }
+
+    /// Zoom (log2 scale, mpv video-zoom) + pan (fractions of the scaled picture), kept inside the picture.
+    fn set_zoom(&mut self, z: f32, pan: (f32, f32)) {
+        self.zoom = z.clamp(-1.0, 3.0);
+        let s = 2f32.powf(self.zoom.max(0.0));
+        let lim = (0.5 - 0.5 / s).max(0.0);
+        self.pan = (pan.0.clamp(-lim, lim), pan.1.clamp(-lim, lim));
+        if let Some(m) = &self.mpv {
+            m.set_f64("video-zoom", self.zoom as f64);
+            m.set_f64("video-pan-x", self.pan.0 as f64);
+            m.set_f64("video-pan-y", self.pan.1 as f64);
+        }
+    }
+
+    /// Ctrl + wheel: zoom by `factor` keeping the point under the mouse where it is.
+    fn zoom_at(&mut self, pic: Rect, at: Pos2, factor: f32) {
+        let Some(d) = self.video_dims() else { return };
+        let base = if self.crop { cover(pic, d) } else { fit(pic, d) };
+        let z0 = self.zoom.max(0.0);
+        let z1 = (z0 + factor.log2()).clamp(0.0, 3.0);
+        let (s0, s1) = (2f32.powf(z0), 2f32.powf(z1));
+        let c = ((at.x - pic.center().x) / base.width(), (at.y - pic.center().y) / base.height());
+        let pan = (c.0 / s1 - c.0 / s0 + self.pan.0, c.1 / s1 - c.1 / s0 + self.pan.1);
+        self.set_zoom(z1, if z1 <= 0.001 { (0.0, 0.0) } else { pan });
+        self.toast(format!("{} {:.0}%", t!("ซูม"), s1 * 100.0));
+    }
+
+    fn apply_quality(&self) {
+        let Some(m) = &self.mpv else { return };
+        let (scale, cscale, dscale, hq, deband) = match self.p.quality {
+            1 => ("bilinear", "bilinear", "bilinear", false, false),
+            2 => ("ewa_lanczossharp", "ewa_lanczossharp", "mitchell", true, true),
+            _ => ("spline36", "spline36", "mitchell", true, false),
+        };
+        m.set("scale", scale);
+        m.set("cscale", cscale);
+        m.set("dscale", dscale);
+        m.set("correct-downscaling", if hq { "yes" } else { "no" });
+        m.set("linear-downscaling", if hq { "yes" } else { "no" });
+        m.set("sigmoid-upscaling", if hq { "yes" } else { "no" });
+        m.set("deband", if deband { "yes" } else { "no" });
+        // display-synced "smooth motion" (video-sync=display-resample + interpolation) was tried 2026-11-28 and dropped:
+        // with libmpv's render API driven by egui repaints it dropped ~14 frames/s — see docs/pitfalls.md
+        m.set("video-sync", "audio");
+        m.set("interpolation", "no");
+    }
+
+    /// Audio filters: equaliser bands that are not flat, night-mode compressor, loudness levelling.
+    fn af_chain(&self) -> String {
+        let mut v: Vec<String> = vec![];
+        let g = self.p.eq;
+        let fmt = |x: f32| format!("{x:.1}");
+        if g[0].abs() > 0.05 {
+            v.push(format!("bass=g={}:f=90:w=0.7", fmt(g[0])));
+        }
+        for (i, f) in [(1usize, 250), (2, 1000), (3, 3200)] {
+            if g[i].abs() > 0.05 {
+                v.push(format!("equalizer=f={f}:t=o:w=1.4:g={}", fmt(g[i])));
+            }
+        }
+        if g[4].abs() > 0.05 {
+            v.push(format!("treble=g={}:f=9000:w=0.7", fmt(g[4])));
+        }
+        if self.p.night {
+            v.push("acompressor=threshold=0.08:ratio=6:attack=8:release=300:makeup=3".into());
+        }
+        if self.p.norm {
+            v.push("dynaudnorm=f=200:g=11".into());
+        }
+        if g.iter().any(|x| *x > 0.05) || self.p.night {
+            v.push("alimiter=limit=0.95".into()); // boosted bands must not clip
+        }
+        v.join(",")
+    }
+    fn apply_af(&mut self) {
+        let c = self.af_chain();
+        if c != self.af_now {
+            if let Some(m) = &self.mpv {
+                let ok = m.set("af", &c);
+                plog(format!("af ok={ok} [{c}]"));
+                if !ok {
+                    m.set("af", ""); // a filter this libmpv lacks: keep the sound rather than lose it
+                }
+            }
+            self.af_now = c;
+        }
+        self.af_due = None;
+    }
+
+    // ---------------------------------------------------------------- mini player
+    fn toggle_mini(&mut self, ctx: &egui::Context) {
+        if self.mini.is_some() {
+            self.exit_mini(ctx);
+        } else {
+            self.enter_mini(ctx);
+        }
+    }
+    fn enter_mini(&mut self, ctx: &egui::Context) {
+        let (rect, maximized) = ctx.input(|i| (i.viewport().outer_rect, i.viewport().maximized.unwrap_or(false)));
+        if self.shell.fullscreen {
+            self.shell.fullscreen = false;
+            ctx.send_viewport_cmd(ViewportCommand::Fullscreen(false));
+        }
+        self.mini = Some(MiniRestore { rect: if maximized { None } else { rect }, maximized, on_top: self.on_top });
+        let ppp = ctx.pixels_per_point();
+        let wa = winmedia::work_area(self.hwnd).map(|a| Rect::from_min_max(Pos2::new(a[0] as f32 / ppp, a[1] as f32 / ppp), Pos2::new(a[2] as f32 / ppp, a[3] as f32 / ppp)));
+        let d = self.video_dims().unwrap_or((16.0, 9.0));
+        let w = 420.0f32;
+        let h = (w * d.1 / d.0).clamp(150.0, 440.0);
+        let mut r = match wa {
+            Some(a) => Rect::from_min_size(Pos2::new(a.right() - w - 20.0, a.bottom() - h - 20.0), Vec2::new(w, h)),
+            None => Rect::from_min_size(Pos2::new(40.0, 40.0), Vec2::new(w, h)),
+        };
+        // where the user last left it, if that is still on this screen
+        if let (Some([x, y, mw, mh]), Some(a)) = (self.p.mini_rect, wa) {
+            let s = Rect::from_min_size(Pos2::new(x, y), Vec2::new(mw, mh));
+            if a.contains_rect(s) {
+                r = s;
+            }
+        }
+        ctx.send_viewport_cmd(ViewportCommand::Maximized(false));
+        ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(Vec2::new(200.0, 112.0)));
+        ctx.send_viewport_cmd(ViewportCommand::InnerSize(r.size()));
+        ctx.send_viewport_cmd(ViewportCommand::OuterPosition(r.min));
+        ctx.send_viewport_cmd(ViewportCommand::WindowLevel(egui::WindowLevel::AlwaysOnTop));
+        self.last_move = Instant::now();
+    }
+    fn exit_mini(&mut self, ctx: &egui::Context) {
+        let Some(m) = self.mini.take() else { return };
+        if let Some(r) = ctx.input(|i| i.viewport().outer_rect) {
+            self.p.mini_rect = Some([r.left(), r.top(), r.width(), r.height()]);
+        }
+        let (sw, sh) = work_area();
+        ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(Vec2::new(1040.0f32.min(sw * 0.92), 680.0f32.min(sh * 0.92))));
+        if let Some(r) = m.rect {
+            ctx.send_viewport_cmd(ViewportCommand::InnerSize(r.size()));
+            ctx.send_viewport_cmd(ViewportCommand::OuterPosition(r.min));
+        }
+        if m.maximized {
+            ctx.send_viewport_cmd(ViewportCommand::Maximized(true));
+        }
+        ctx.send_viewport_cmd(ViewportCommand::WindowLevel(if m.on_top { egui::WindowLevel::AlwaysOnTop } else { egui::WindowLevel::Normal }));
+        settings::save("player.json", &self.p);
+    }
+
+    // ---------------------------------------------------------------- sleep timer
+    fn cycle_sleep(&mut self, dir: i32) {
+        let cur = match self.sleep {
+            Sleep::Off => 0usize,
+            Sleep::End => 1,
+            Sleep::At(_, m) => SLEEP_STEPS.iter().position(|x| *x == m).map(|i| i + 1).unwrap_or(0),
+        };
+        let n = SLEEP_STEPS.len() + 1;
+        let next = if dir < 0 { 0 } else { (cur + 1) % n };
+        self.sleep = match next {
+            0 => Sleep::Off,
+            1 => Sleep::End,
+            i => {
+                let m = SLEEP_STEPS[i - 1];
+                Sleep::At(Instant::now() + Duration::from_secs(m as u64 * 60), m)
+            }
+        };
+        self.toast(match self.sleep {
+            Sleep::Off => t!("ตั้งเวลาปิด: ปิด").to_string(),
+            Sleep::End => t!("ตั้งเวลาปิด: หยุดเมื่อจบคลิปนี้").to_string(),
+            Sleep::At(_, m) => t!("ตั้งเวลาปิด: หยุดใน {} นาที", m),
+        });
+    }
+    fn sleep_label(&self) -> Option<String> {
+        match self.sleep {
+            Sleep::Off => None,
+            Sleep::End => Some(t!("จบคลิป").to_string()),
+            Sleep::At(at, _) => {
+                let left = at.saturating_duration_since(Instant::now()).as_secs();
+                Some(format!("{}:{:02}", left / 60, left % 60))
+            }
+        }
+    }
+    fn sleep_now(&mut self) {
+        self.sleep = Sleep::Off;
+        if let Some(m) = &self.mpv {
+            m.set_flag("pause", true);
+        }
+        self.save();
+        self.toast(t!("ตั้งเวลาปิด: หยุดเล่นแล้ว"));
+    }
+
+    // ---------------------------------------------------------------- intro / credits
+    fn folder_mem(&self) -> Option<&FolderMem> {
+        self.list.get(self.idx).and_then(|p| self.p.folders.get(&folder_key(p)))
+    }
+    fn folder_mem_mut(&mut self) -> Option<&mut FolderMem> {
+        let k = folder_key(self.list.get(self.idx)?);
+        Some(self.p.folders.entry(k).or_default())
+    }
+    /// "skip intro" / "next episode" offered right now: (label, target; None = next file)
+    fn skip_offer(&self) -> Option<(&'static str, Option<f64>)> {
+        if !self.loaded || self.dur <= 0.0 {
+            return None;
+        }
+        let f = self.folder_mem()?;
+        if let Some((a, b)) = f.intro {
+            if self.pos >= a && self.pos < b - 1.0 {
+                return Some((t!("ข้ามอินโทร"), Some(b)));
+            }
+        }
+        if let Some(c) = f.credits {
+            if self.pos >= self.dur - c && self.pos < self.dur - 0.5 && self.idx + 1 < self.list.len() && self.sleep != Sleep::End {
+                return Some((t!("ตอนถัดไป"), None));
+            }
+        }
+        None
+    }
+    fn do_skip(&mut self, target: Option<f64>) {
+        match target {
+            Some(b) => {
+                self.intro_done = true;
+                self.seek_abs(b, false);
+                self.toast(t!("ข้ามอินโทรแล้ว (← ย้อนกลับ)"));
+            }
+            None => {
+                self.credits_done = true;
+                self.next(1);
+            }
+        }
     }
 
     fn apply_adjust(&self) {
@@ -470,9 +991,10 @@ impl App {
         if file_loaded {
             self.loaded = true;
             self.bad = None;
+            let mut resumed = None;
             if let Some(t) = self.pending_resume.take() {
                 m.command(&["seek", &format!("{t}"), "absolute"]);
-                self.toast = Some((t!("เล่นต่อจาก {}", fmt_time(t, false)), Instant::now()));
+                resumed = Some(t);
             }
             let mt = m.get_str("media-title").unwrap_or_default();
             if !mt.is_empty() {
@@ -481,6 +1003,63 @@ impl App {
             ctx.send_viewport_cmd(ViewportCommand::Title(format!("{} — Prism Player", self.title)));
             self.apply_adjust();
             self.refresh_info();
+            self.toast = None;
+            self.recall();
+            if let Some(t) = resumed {
+                let s = t!("เล่นต่อจาก {}", fmt_time(t, false));
+                self.toast = Some(match self.toast.take() {
+                    Some((o, _)) => (format!("{s} · {o}"), Instant::now()),
+                    None => (s, Instant::now()),
+                });
+                // passed the intro already
+                self.intro_done = self.folder_mem().and_then(|f| f.intro).map(|(_, b)| t >= b - 1.0).unwrap_or(false);
+            }
+            if let Some(w) = &mut self.win {
+                w.poke();
+            }
+        }
+        // intro: skip by itself once per file (only when playing through it, not after a seek back into it)
+        if self.loaded && !self.paused && !self.intro_done {
+            if let Some(f) = self.folder_mem() {
+                if let (Some((a, b)), true) = (f.intro, f.auto_skip) {
+                    if self.pos >= a && self.pos < (a + 3.0).min(b - 1.0) {
+                        self.do_skip(Some(b));
+                    } else if self.pos >= b {
+                        self.intro_done = true;
+                    }
+                }
+            }
+        }
+        // credits: straight to the next episode
+        if self.loaded && !self.paused && !self.credits_done && self.sleep != Sleep::End {
+            if let Some((_, None)) = self.skip_offer() {
+                if self.folder_mem().map(|f| f.auto_skip).unwrap_or(false) {
+                    self.toast(t!("ข้ามเครดิต → ตอนถัดไป"));
+                    self.do_skip(None);
+                    return;
+                }
+            }
+        }
+        // sleep timer
+        if let Sleep::At(at, _) = self.sleep {
+            if Instant::now() >= at {
+                self.sleep_now();
+            } else {
+                ctx.request_repaint_after(Duration::from_secs(1));
+            }
+        }
+        if self.af_due.map(|t| t.elapsed() > Duration::from_millis(250)).unwrap_or(false) {
+            self.apply_af();
+            settings::save("player.json", &self.p);
+        } else if self.af_due.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(120));
+        }
+        if ended && self.sleep == Sleep::End {
+            self.sleep_now();
+            if let Some(path) = self.list.get(self.idx) {
+                self.p.resume.remove(&path.to_string_lossy().to_string());
+            }
+            return;
         }
         if ended {
             if let Some(path) = self.list.get(self.idx) {
@@ -519,7 +1098,14 @@ impl App {
                     let f = !self.shell.fullscreen;
                     self.fullscreen(ctx, f);
                 }
+                Key::Escape if self.mini.is_some() => self.exit_mini(ctx),
                 Key::Escape if self.shell.fullscreen => self.fullscreen(ctx, false),
+                Key::M if mods.ctrl => self.toggle_mini(ctx),
+                Key::Z if !mods.ctrl => self.toggle_crop(),
+                Key::Num0 if mods.ctrl => {
+                    self.set_zoom(0.0, (0.0, 0.0));
+                    self.toast(format!("{} 100%", t!("ซูม")));
+                }
                 Key::M => {
                     if let Some(m) = &self.mpv {
                         m.set_flag("mute", !self.muted);
@@ -612,16 +1198,110 @@ impl App {
             let r = if hov { 8.0 } else { 6.0 };
             ui.painter().circle(Pos2::new(kx, bar.center().y), r, Color32::WHITE, Stroke::new(2.0, GRAD[1]));
         }
-        if let Some(hp) = resp.hover_pos() {
+        // test hook PRISM_SEEKHOVER=<0..1>: behave as if the mouse were over the seek bar there
+        let fake = std::env::var("PRISM_SEEKHOVER").ok().and_then(|v| v.parse::<f32>().ok()).map(|f| Pos2::new(rect.left() + rect.width() * f, rect.center().y));
+        if let Some(hp) = resp.hover_pos().or_else(|| resp.dragged().then(|| resp.interact_pointer_pos()).flatten()).or(fake) {
             if self.dur > 0.0 {
                 let t = x_to_t(hp.x);
                 let s = fmt_time(t, false);
                 let g = ui.painter().layout_no_wrap(s, bold(12.0), ink());
                 let br = Rect::from_center_size(Pos2::new(hp.x.clamp(rect.left() + 30.0, rect.right() - 30.0), rect.top() - 16.0), g.size() + Vec2::new(16.0, 8.0));
+                // preview frame above the time (made in the background; the nearest ready one shows meanwhile)
+                if let Some(tex) = self.seek_thumb(t) {
+                    let sz = tex.size_vec2();
+                    let w = 184.0f32;
+                    let h = (w * sz.y / sz.x.max(1.0)).min(240.0);
+                    let w = h * sz.x / sz.y.max(1.0);
+                    let tr = Rect::from_center_size(Pos2::new(hp.x.clamp(rect.left() + w / 2.0 + 6.0, rect.right() - w / 2.0 - 6.0), br.top() - 8.0 - h / 2.0), Vec2::new(w, h));
+                    let p = ui.painter();
+                    p.add(shadow().as_shape(tr.expand(4.0), CornerRadius::same(14)));
+                    glass_strong_paint(p, tr.expand(4.0), 14);
+                    p.add(egui::epaint::RectShape::filled(tr, CornerRadius::same(10), Color32::WHITE).with_texture(tex.id(), Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0))));
+                }
                 glass_strong_paint(ui.painter(), br, 10);
                 ui.painter().galley(br.center() - g.size() / 2.0, g, ink());
             }
         }
+    }
+
+    /// Seek-bar preview for time `t`: asks the worker for that slot (first), and on the first hover queues the
+    /// whole clip in coarse-to-fine order so the bar fills in while the mouse is elsewhere.
+    fn seek_thumb(&mut self, t: f64) -> Option<egui::TextureHandle> {
+        if self.dur < 2.0 || self.video_dims().is_none() {
+            return None;
+        }
+        let path = self.list.get(self.idx)?.clone();
+        let step = (self.dur / 200.0).max(1.0);
+        let n = ((self.dur / step).ceil() as u32).max(1);
+        let slot = ((t / step).round() as u32).min(n - 1);
+        let w = 240u32;
+        let at = |s: u32| ((s as f64) * step).min((self.dur - 0.5).max(0.0));
+        if !self.seek_tex.contains_key(&slot) && self.seek_asked.insert(slot) {
+            self.thumbs.push(thumbs::Job { tag: thumbs::Tag::Seek(slot), path: path.clone(), t: at(slot), w, jpeg: None }, true);
+        }
+        if !self.seek_filled {
+            self.seek_filled = true;
+            let mut stride = n.next_power_of_two();
+            let mut seen = std::collections::HashSet::new();
+            while stride >= 1 {
+                let mut i = 0;
+                while i < n {
+                    if seen.insert(i) && i != slot {
+                        self.thumbs.push(thumbs::Job { tag: thumbs::Tag::Seek(i), path: path.clone(), t: at(i), w, jpeg: None }, false);
+                    }
+                    i += stride;
+                }
+                stride /= 2;
+            }
+        }
+        (0..=12u32).find_map(|d| self.seek_tex.get(&slot.saturating_sub(d)).or_else(|| self.seek_tex.get(&(slot + d))).cloned())
+    }
+
+    /// Finished pictures from the worker → textures / media-panel cover.
+    fn take_thumbs(&mut self, ctx: &egui::Context) {
+        for d in self.thumbs.take() {
+            plog(format!("thumb {:?} {}x{}", d.tag, d.size[0], d.size[1]));
+            match d.tag {
+                thumbs::Tag::Seek(slot) => {
+                    if d.gen == self.thumbs.gen() && !d.rgba.is_empty() && !self.seek_tex.contains_key(&slot) {
+                        let img = egui::ColorImage::from_rgba_unmultiplied(d.size, &d.rgba);
+                        self.seek_tex.insert(slot, ctx.load_texture(format!("seek-{slot}"), img, egui::TextureOptions::LINEAR));
+                    }
+                }
+                thumbs::Tag::Home(key) => {
+                    let t = (!d.rgba.is_empty()).then(|| ctx.load_texture(format!("home-{key}"), egui::ColorImage::from_rgba_unmultiplied(d.size, &d.rgba), egui::TextureOptions::LINEAR));
+                    self.home_tex.insert(key, t);
+                }
+                thumbs::Tag::Cover => {
+                    if let (Some(j), Some(w)) = (&d.jpeg, &mut self.win) {
+                        w.set_cover(j);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Start-screen cards: the recent files that still exist, with where they were left.
+    fn build_home(&mut self) {
+        let mut v = vec![];
+        for r in &self.p.recent {
+            if v.len() >= 8 {
+                break;
+            }
+            let p = PathBuf::from(r);
+            if !p.is_file() {
+                continue;
+            }
+            let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+            v.push(HomeItem { key: r.clone(), name, pos: self.p.resume.get(r).copied(), len: self.p.lens.get(r).copied(), path: p });
+        }
+        for it in &v {
+            if !self.home_tex.contains_key(&it.key) && self.home_asked.insert(it.key.clone()) {
+                let t = it.pos.or_else(|| it.len.map(|l| (l * 0.1).min(60.0))).unwrap_or(3.0);
+                self.thumbs.push(thumbs::Job { tag: thumbs::Tag::Home(it.key.clone()), path: it.path.clone(), t, w: 360, jpeg: None }, false);
+            }
+        }
+        self.home = Some(v);
     }
 
     fn controls(&mut self, ui: &mut Ui, rect: Rect, ctx: &egui::Context) {
@@ -639,8 +1319,11 @@ impl App {
         }
         ui.add_space(8.0);
         let fs = self.shell.fullscreen;
-        if icon_btn(ui, if fs { "unfit" } else { "fit" }, t!("เต็มจอ (F)"), false).clicked() {
+        if icon_btn(ui, if fs { "unfit" } else { "fit" }, if fs { t!("ออกจากเต็มจอ (F · Esc)") } else { t!("เต็มจอ (F)") }, false).clicked() {
             self.fullscreen(ctx, !fs);
+        }
+        if icon_btn(ui, "pip", t!("มินิเพลเยอร์ลอยมุมจอ (Ctrl+M)"), false).clicked() {
+            self.toggle_mini(ctx);
         }
         if icon_btn(ui, "list", t!("แผงเครื่องมือ (Tab)"), self.p.side).clicked() {
             self.p.side = !self.p.side;
@@ -656,6 +1339,17 @@ impl App {
         }
         if icon_btn(ui, "audio", t!("สลับแทร็กเสียง (B)"), false).clicked() {
             self.cycle("audio");
+        }
+        // sleep timer: click = next choice, right-click = off
+        let sl = self.sleep_label();
+        if let Some(l) = &sl {
+            ui.label(egui::RichText::new(l).monospace().size(11.5).color(ACCENT));
+        }
+        let r = icon_btn(ui, "clock", t!("ตั้งเวลาปิด — คลิกเพื่อเปลี่ยน · คลิกขวาเพื่อปิด"), sl.is_some());
+        if r.clicked() {
+            self.cycle_sleep(1);
+        } else if r.secondary_clicked() {
+            self.cycle_sleep(-1);
         }
         ui.add_space(4.0);
         // speed chip
@@ -781,6 +1475,9 @@ impl App {
         if check(ui, &mut lo, t!("เล่นวนคลิปนี้ (Ctrl+R)")).changed() {
             self.toggle_loop();
         }
+        if self.loaded {
+            self.intro_box(ui);
+        }
         ui.add_space(6.0);
         let mut play = None;
         let mut remove = None;
@@ -836,6 +1533,71 @@ impl App {
         }
     }
 
+    /// Intro / credits of this folder (a series): set once while watching, every episode follows.
+    fn intro_box(&mut self, ui: &mut Ui) {
+        ui.add_space(10.0);
+        heading(ui, "skip", t!("ข้ามอินโทร / เครดิต (ทุกไฟล์ในโฟลเดอร์นี้)"));
+        let pos = self.pos;
+        let dur = self.dur;
+        let f = self.folder_mem().cloned().unwrap_or_default();
+        let intro_txt = match f.intro {
+            Some((a, b)) => format!("{} {} – {}", t!("อินโทร"), fmt_time(a, false), fmt_time(b, false)),
+            None => t!("ยังไม่ได้ตั้งอินโทร").to_string(),
+        };
+        caption(ui, intro_txt);
+        let mut set_a = false;
+        let mut set_b = false;
+        let mut clr = false;
+        ui.horizontal_wrapped(|ui| {
+            set_a = pill(ui, None, t!("เริ่มอินโทร = ตอนนี้"), Kind::Secondary).clicked();
+            set_b = pill(ui, None, t!("จบอินโทร = ตอนนี้"), Kind::Secondary).clicked();
+            if f.intro.is_some() {
+                clr = pill(ui, Some("x"), "", Kind::Ghost).on_hover_text(t!("ลบ")).clicked();
+            }
+        });
+        let credits_txt = match f.credits {
+            Some(c) => t!("เครดิตท้าย: {} สุดท้าย → ไปตอนถัดไป", fmt_time(c, false)),
+            None => t!("ยังไม่ได้ตั้งเครดิตท้าย").to_string(),
+        };
+        caption(ui, credits_txt);
+        let mut set_c = false;
+        let mut clr_c = false;
+        ui.horizontal(|ui| {
+            set_c = pill(ui, None, t!("เครดิตเริ่ม = ตอนนี้"), Kind::Secondary).clicked();
+            if f.credits.is_some() {
+                clr_c = pill(ui, Some("x"), "", Kind::Ghost).on_hover_text(t!("ลบ")).clicked();
+            }
+        });
+        let mut auto = f.auto_skip;
+        let auto_changed = check(ui, &mut auto, t!("ข้ามให้เองอัตโนมัติ")).changed();
+        if !(set_a || set_b || clr || set_c || clr_c || auto_changed) {
+            return;
+        }
+        let Some(fm) = self.folder_mem_mut() else { return };
+        if set_a {
+            let b = fm.intro.map(|(_, b)| b).filter(|b| *b > pos + 1.0).unwrap_or((pos + 90.0).min(dur));
+            fm.intro = Some((pos, b));
+        }
+        if set_b {
+            let a = fm.intro.map(|(a, _)| a).filter(|a| *a < pos - 1.0).unwrap_or(0.0);
+            fm.intro = Some((a, pos));
+        }
+        if clr {
+            fm.intro = None;
+        }
+        if set_c && dur > 0.0 {
+            fm.credits = Some((dur - pos).max(1.0));
+        }
+        if clr_c {
+            fm.credits = None;
+        }
+        if auto_changed {
+            fm.auto_skip = auto;
+        }
+        self.intro_done = true; // don't jump right now while setting it up
+        settings::save("player.json", &self.p);
+    }
+
     fn tab_adjust(&mut self, ui: &mut Ui) {
         heading(ui, "drop", t!("ปรับภาพ"));
         let mut a = self.adj;
@@ -878,11 +1640,51 @@ impl App {
             }
         });
         let mut z = self.zoom;
-        if slider_row(ui, t!("ซูม"), &mut z, -1.0..=2.0, "", 2) {
-            self.zoom = z;
-            if let Some(m) = &self.mpv {
-                m.set_f64("video-zoom", z as f64);
+        if slider_row(ui, t!("ซูม"), &mut z, -1.0..=3.0, "", 2) {
+            let pan = self.pan;
+            self.set_zoom(z, pan);
+        }
+        caption(ui, t!("Ctrl + ล้อเมาส์บนภาพ = ซูมตรงจุดที่ชี้ · ลากเพื่อเลื่อนดู · Ctrl+0 = 100%"));
+        let mut cr = self.crop;
+        if check(ui, &mut cr, t!("เต็มพื้นที่แบบตัดขอบ ไม่มีแถบดำ (Z)")).changed() {
+            self.toggle_crop();
+        }
+        ui.add_space(8.0);
+        heading(ui, "sparkle", t!("คุณภาพภาพ"));
+        ui.horizontal(|ui| {
+            for (q, l) in [(1u8, t!("ประหยัด")), (0, t!("สมดุล")), (2, t!("สูงสุด"))] {
+                if chip(ui, l, self.p.quality == q).clicked() && self.p.quality != q {
+                    self.p.quality = q;
+                    self.apply_quality();
+                    settings::save("player.json", &self.p);
+                }
             }
+        });
+        caption(ui, match self.p.quality {
+            1 => t!("ใช้การ์ดจอน้อยที่สุด — เหมาะกับโน้ตบุ๊กตอนใช้แบต"),
+            2 => t!("ขยายภาพคมที่สุด + ลบแถบสีเป็นขั้น — ใช้การ์ดจอมากขึ้น เหมาะกับจอใหญ่"),
+            _ => t!("คมและลื่น ใช้การ์ดจอพอดี ๆ (ค่าเริ่มต้น)"),
+        });
+        ui.add_space(8.0);
+        heading(ui, "fit", t!("หน้าตา"));
+        ui.horizontal(|ui| {
+            row_label(ui, t!("เต็มจอแบบ"));
+            if chip(ui, t!("ภาพเต็มจอ"), !self.p.fs_frame).clicked() {
+                self.p.fs_frame = false;
+                settings::save("player.json", &self.p);
+            }
+            if chip(ui, t!("มีกรอบแสง"), self.p.fs_frame).clicked() {
+                self.p.fs_frame = true;
+                settings::save("player.json", &self.p);
+            }
+        });
+        let mut amb = !self.p.no_ambient;
+        if check(ui, &mut amb, t!("แสงรอบวิดีโอ (หน้าต่างปกติ)")).changed() {
+            self.p.no_ambient = !amb;
+            settings::save("player.json", &self.p);
+        }
+        if classic() {
+            caption(ui, t!("กรอบแสงและแสงรอบวิดีโอใช้ได้ในสไตล์ Glass"));
         }
         let mut d = self.deint;
         if check(ui, &mut d, t!("ลบเส้นสาน (deinterlace)")).changed() {
@@ -905,12 +1707,34 @@ impl App {
         }
         ui.add_space(8.0);
         heading(ui, "audio", t!("เสียง"));
-        let mut n = self.norm;
-        if check(ui, &mut n, t!("ปรับระดับเสียงให้สม่ำเสมอ")).changed() {
-            self.norm = n;
-            if let Some(m) = &self.mpv {
-                m.set("af", if n { "lavfi=[dynaudnorm=f=200:g=11]" } else { "" });
+        ui.horizontal_wrapped(|ui| {
+            for (name, g) in EQ_PRESETS {
+                if chip(ui, prism_shell::i18n::tr(name), self.p.eq == g).clicked() {
+                    self.p.eq = g;
+                    self.apply_af();
+                    settings::save("player.json", &self.p);
+                }
             }
+        });
+        let mut eq = self.p.eq;
+        for (i, b) in EQ_BANDS.iter().enumerate() {
+            slider_row(ui, prism_shell::i18n::tr(b), &mut eq[i], -12.0..=12.0, " dB", 0);
+        }
+        if eq != self.p.eq {
+            self.p.eq = eq;
+            self.af_due = Some(Instant::now()); // applied once the slider rests (a filter change re-opens the sound)
+        }
+        let mut ni = self.p.night;
+        if check(ui, &mut ni, t!("โหมดกลางคืน — เบาเสียงดัง ยกเสียงพูด")).changed() {
+            self.p.night = ni;
+            self.apply_af();
+            settings::save("player.json", &self.p);
+        }
+        let mut n = self.p.norm;
+        if check(ui, &mut n, t!("ปรับระดับเสียงให้สม่ำเสมอ")).changed() {
+            self.p.norm = n;
+            self.apply_af();
+            settings::save("player.json", &self.p);
         }
         let mut ad = self.audio_delay;
         if slider_row(ui, t!("หน่วงเสียง"), &mut ad, -5.0..=5.0, " s", 2) {
@@ -929,6 +1753,7 @@ impl App {
                     m.command(&["sub-add", &f.to_string_lossy(), "select"]);
                     self.tracks = m.tracks();
                 }
+                self.user_tracks = true;
             }
         }
         let mut sd = self.sub_delay;
@@ -958,12 +1783,14 @@ impl App {
                     if let Some(m) = &self.mpv {
                         m.set(prop, "no");
                     }
+                    self.user_tracks = true;
                 }
                 for tr in &list {
                     if ui.selectable_label(tr.selected, track_name(tr)).clicked() {
                         if let Some(m) = &self.mpv {
                             m.set(prop, &tr.id.to_string());
                         }
+                        self.user_tracks = true;
                     }
                 }
             });
@@ -1019,6 +1846,8 @@ impl App {
             ("← →", t!("ย้อน / ข้าม 5 วินาที (Ctrl = 1 นาที)")),
             ("↑ ↓", t!("เสียง")),
             ("F · Esc", t!("เต็มจอ / ออก")),
+            ("Z", t!("เห็นภาพครบ / เต็มพื้นที่แบบตัดขอบ")),
+            ("Ctrl+M", t!("มินิเพลเยอร์ลอยมุมจอ")),
             (". ,", t!("ทีละเฟรม")),
             ("[ ] =", t!("ความเร็ว")),
             ("N P", t!("ไฟล์ถัดไป / ก่อนหน้า")),
@@ -1086,11 +1915,24 @@ impl App {
     }
 
     fn empty_state(&mut self, ui: &mut Ui, r: Rect) {
-        let c = r.center() - Vec2::new(0.0, 60.0);
-        logo(ui.painter(), c, 84.0);
-        ui.painter().text(c + Vec2::new(0.0, 70.0), Align2::CENTER_CENTER, t!("ลากวิดีโอหรือไฟล์เสียงมาวางที่นี่"), bold(18.0), Color32::from_rgb(0xee, 0xf1, 0xff));
-        ui.painter().text(c + Vec2::new(0.0, 96.0), Align2::CENTER_CENTER, t!("รองรับ MP4 · MKV · WebM · AVI · MOV · GIF · MP3 · FLAC และอีกมาก"), font(12.5), rgba(220, 225, 255, 0.7));
-        let br = Rect::from_center_size(c + Vec2::new(0.0, 140.0), Vec2::new(300.0, 36.0));
+        if self.home.is_none() && self.mpv.is_some() {
+            self.build_home();
+        }
+        let n = self.home.as_ref().map(|h| h.len()).unwrap_or(0);
+        // with cards the welcome sits higher; without, in the middle as before
+        let card = Vec2::new(232.0, 178.0);
+        let gap = 14.0;
+        let cols = (((r.width() - 48.0 + gap) / (card.x + gap)).floor() as usize).clamp(1, 4);
+        let rows = if n == 0 { 0 } else { n.div_ceil(cols).min(if r.height() > 660.0 { 2 } else { 1 }) };
+        let cards_h = if rows == 0 { 0.0 } else { 40.0 + rows as f32 * (card.y + gap) };
+        let block_h = 250.0 + cards_h;
+        let top = (r.center().y - block_h / 2.0).max(r.top() + 16.0);
+        let c = Pos2::new(r.center().x, top + 50.0);
+        logo(ui.painter(), c, if rows > 0 { 64.0 } else { 84.0 });
+        let ty = if rows > 0 { 56.0 } else { 70.0 };
+        ui.painter().text(c + Vec2::new(0.0, ty), Align2::CENTER_CENTER, t!("ลากวิดีโอหรือไฟล์เสียงมาวางที่นี่"), bold(18.0), Color32::from_rgb(0xee, 0xf1, 0xff));
+        ui.painter().text(c + Vec2::new(0.0, ty + 26.0), Align2::CENTER_CENTER, t!("รองรับ MP4 · MKV · WebM · AVI · MOV · GIF · MP3 · FLAC และอีกมาก"), font(12.5), rgba(220, 225, 255, 0.7));
+        let br = Rect::from_center_size(c + Vec2::new(0.0, ty + 70.0), Vec2::new(300.0, 36.0));
         let mut cu = ui.new_child(egui::UiBuilder::new().max_rect(br).layout(egui::Layout::left_to_right(egui::Align::Center)));
         cu.add_space(18.0);
         if pill_sized(&mut cu, Some("folder"), t!("เปิดไฟล์"), Kind::Primary, 36.0).clicked() {
@@ -1100,7 +1942,81 @@ impl App {
             spawn_studio(&[]);
         }
         if let Some(e) = &self.err {
-            ui.painter().text(c + Vec2::new(0.0, 190.0), Align2::CENTER_CENTER, format!("{} {e}", t!("โหลดตัวเล่นวิดีโอไม่สำเร็จ:")), font(12.5), DANGER);
+            ui.painter().text(c + Vec2::new(0.0, ty + 116.0), Align2::CENTER_CENTER, format!("{} {e}", t!("โหลดตัวเล่นวิดีโอไม่สำเร็จ:")), font(12.5), DANGER);
+        }
+        if rows == 0 {
+            return;
+        }
+        // "continue watching" cards
+        let gy = br.bottom() + 34.0;
+        let shown = (rows * cols).min(n);
+        let row_w = |k: usize| k as f32 * card.x + (k.saturating_sub(1)) as f32 * gap;
+        let x0 = r.center().x - row_w(cols.min(n)) / 2.0;
+        ui.painter().text(Pos2::new(x0, gy), Align2::LEFT_CENTER, t!("ดูต่อ · เปิดล่าสุด"), bold(13.5), rgba(230, 234, 255, 0.92));
+        let mut open = None;
+        let mut forget = None;
+        let items = self.home.take().unwrap_or_default();
+        for (i, it) in items.iter().take(shown).enumerate() {
+            let (row, col) = (i / cols, i % cols);
+            let cr = Rect::from_min_size(Pos2::new(x0 + col as f32 * (card.x + gap), gy + 18.0 + row as f32 * (card.y + gap)), card);
+            let resp = ui.interact(cr, ui.scope_id().with(("home", i)), Sense::click());
+            let p = ui.painter();
+            p.rect_filled(cr, CornerRadius::same(14), if resp.hovered() { rgba(255, 255, 255, 0.13) } else { rgba(255, 255, 255, 0.06) });
+            let ir = Rect::from_min_size(cr.min + Vec2::splat(6.0), Vec2::new(card.x - 12.0, (card.x - 12.0) * 9.0 / 16.0));
+            p.rect_filled(ir, CornerRadius::same(10), rgba(0, 0, 0, 0.35));
+            match self.home_tex.get(&it.key) {
+                Some(Some(tex)) => {
+                    // fill the 16:9 slot, cutting the longer side
+                    let sz = tex.size_vec2();
+                    let (ia, ra) = (sz.x / sz.y.max(1.0), ir.width() / ir.height());
+                    let uv = if ia > ra {
+                        let k = ra / ia;
+                        Rect::from_min_max(Pos2::new(0.5 - k / 2.0, 0.0), Pos2::new(0.5 + k / 2.0, 1.0))
+                    } else {
+                        let k = ia / ra;
+                        Rect::from_min_max(Pos2::new(0.0, 0.5 - k / 2.0), Pos2::new(1.0, 0.5 + k / 2.0))
+                    };
+                    p.add(egui::epaint::RectShape::filled(ir, CornerRadius::same(10), Color32::WHITE).with_texture(tex.id(), uv));
+                }
+                Some(None) => icons::paint(ui, ir, if is_ext(&it.path, &["mp3", "flac", "wav", "m4a", "aac", "ogg", "opus", "wma", "alac", "ape", "mka"]) { "audio" } else { "film" }, 30.0, rgba(230, 234, 255, 0.55)),
+                None => {}
+            }
+            if let (Some(pos), Some(len)) = (it.pos, it.len) {
+                let f = (pos / len.max(1.0)).clamp(0.0, 1.0) as f32;
+                let bar = Rect::from_min_max(Pos2::new(ir.left() + 8.0, ir.bottom() - 9.0), Pos2::new(ir.right() - 8.0, ir.bottom() - 5.0));
+                p.rect_filled(bar, CornerRadius::same(2), rgba(255, 255, 255, 0.30));
+                p.rect_filled(Rect::from_min_max(bar.min, Pos2::new(bar.left() + bar.width() * f, bar.bottom())), CornerRadius::same(2), GRAD[1]);
+            }
+            if resp.hovered() {
+                icons::paint(ui, Rect::from_center_size(ir.center(), Vec2::splat(40.0)), "play", 34.0, Color32::WHITE);
+            }
+            let g = one_line(ui, &it.name, bold(12.5), Color32::from_rgb(0xee, 0xf1, 0xff), card.x - 20.0);
+            ui.painter().galley(Pos2::new(cr.left() + 10.0, ir.bottom() + 8.0), g, Color32::WHITE);
+            let sub = match (it.pos, it.len) {
+                (Some(pos), Some(len)) => t!("ดูต่อจาก {} · เหลือ {}", fmt_time(pos, false), fmt_time((len - pos).max(0.0), false)),
+                (Some(pos), None) => t!("ดูต่อจาก {}", fmt_time(pos, false)),
+                (None, Some(len)) => fmt_time(len, false),
+                _ => String::new(),
+            };
+            ui.painter().text(Pos2::new(cr.left() + 10.0, ir.bottom() + 36.0), Align2::LEFT_CENTER, sub, font(11.5), rgba(220, 225, 255, 0.7));
+            let resp = resp.on_hover_text(format!("{}
+{}", it.path.display(), t!("คลิกขวา = เอาออกจากรายการ")));
+            if resp.clicked() {
+                open = Some(it.path.clone());
+            }
+            if resp.secondary_clicked() {
+                forget = Some(it.key.clone());
+            }
+        }
+        self.home = Some(items);
+        if let Some(k) = forget {
+            self.p.recent.retain(|r| *r != k);
+            self.p.resume.remove(&k);
+            settings::save("player.json", &self.p);
+            self.home = None;
+        }
+        if let Some(p) = open {
+            self.open_many(vec![p]);
         }
     }
 }
@@ -1114,7 +2030,11 @@ impl eframe::App for App {
         }
         self.focus_sync = focused;
         self.poll(&ctx);
+        self.media_commands();
+        self.take_thumbs(&ctx);
         self.keys(&ctx);
+        self.test_shots(&ctx);
+        self.test_acts(&ctx);
         let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).filter(|p| !p.as_os_str().is_empty()).collect());
         if !dropped.is_empty() {
             self.open_many(dropped);
@@ -1122,45 +2042,55 @@ impl eframe::App for App {
         if ctx.input(|i| i.pointer.delta() != Vec2::ZERO || i.pointer.any_down()) {
             self.last_move = Instant::now();
         }
+        // mouse side buttons: back / forward 10 s
+        let (xb, xf) = ctx.input(|i| (i.pointer.button_pressed(egui::PointerButton::Extra1), i.pointer.button_pressed(egui::PointerButton::Extra2)));
+        if self.loaded && xb {
+            self.seek_rel(-10.0);
+        }
+        if self.loaded && xf {
+            self.seek_rel(10.0);
+        }
         let full = ctx.content_rect();
         let fs = self.shell.fullscreen;
-        if !fs {
-            paint_bg(ui.painter(), full);
-        } else {
+        let mini = self.mini.is_some();
+        let glassy = !classic();
+        if fs {
             ui.painter().rect_filled(full, CornerRadius::ZERO, Color32::BLACK);
+        } else if mini {
+            ui.painter().rect_filled(full, CornerRadius::ZERO, video_bg());
+        } else {
+            paint_bg(ui.painter(), full);
         }
         let m = 12.0;
         let tb = Rect::from_min_size(full.min + Vec2::splat(m), Vec2::new(full.width() - 2.0 * m, 52.0));
         let ctrl_h = 92.0;
-        let show_ctrl = !fs || self.last_move.elapsed() < Duration::from_millis(2200) || self.paused;
+        let recent_move = self.last_move.elapsed() < Duration::from_millis(2200);
+        let show_ctrl = (!fs && !mini) || recent_move || self.paused;
         let side_w = 340.0;
-        let side_on = self.p.side && !fs;
-        let video = if fs {
+        let side_on = self.p.side && !fs && !mini;
+        let video = if fs || mini {
             full
         } else {
             Rect::from_min_max(Pos2::new(full.left() + m, tb.bottom() + 10.0), Pos2::new(full.right() - m - if side_on { side_w + 10.0 } else { 0.0 }, full.bottom() - m - ctrl_h - 10.0))
         };
-        // video
-        let vr = CornerRadius::same(18);
-        // in full screen the clip sits at its own aspect; the rest is its light, refracted
-        let mut pic = video;
-        if fs {
-            if let Some(m) = &self.mpv {
-                let dw = m.get_i64("video-out-params/dw").or_else(|| m.get_i64("dwidth")).unwrap_or(0) as f32;
-                let dh = m.get_i64("video-out-params/dh").or_else(|| m.get_i64("dheight")).unwrap_or(0) as f32;
-                // rotation (file metadata + R key, mpv sums them) turns the picture sideways: swap its shape
-                let rot = m.get_i64("video-params/rotate").unwrap_or(self.rotate); // already includes the R-key rotation
-                let (dw, dh) = if rot.rem_euclid(180) == 90 { (dh, dw) } else { (dw, dh) };
-                if dw > 0.0 && dh > 0.0 {
-                    let area = full.shrink(full.height() * 0.045);
-                    let s = (area.width() / dw).min(area.height() / dh);
-                    pic = Rect::from_center_size(area.center(), Vec2::new(dw * s, dh * s));
-                }
-            }
-        } else {
-            ui.painter().rect_filled(video, vr, video_bg());
+        // --- where the picture goes
+        // full screen "fill" (default): the picture as large as the screen allows, black where the shape differs
+        // full screen "frame" (old look): the picture inside its own refracted light
+        // window: with ambient light the picture floats at its own shape, its light spilling around it
+        let dims = self.video_dims();
+        let fs_frame = fs && self.p.fs_frame && glassy;
+        let ambient = !fs && !mini && glassy && !self.p.no_ambient && dims.is_some();
+        let area = if fs_frame { full.shrink(full.height() * 0.045) } else { video };
+        let pic = match dims {
+            Some(d) if !self.crop && (fs || mini || ambient) => fit(area, d),
+            _ => area,
+        };
+        self.last_pic = pic;
+        let vr = if (fs && !fs_frame) || mini { CornerRadius::ZERO } else { CornerRadius::same(18) };
+        if !fs && !mini && !ambient {
+            ui.painter().rect_filled(video, CornerRadius::same(18), video_bg());
         }
-        // full-screen control bar (needed here: the glass bar refracts the same light as the backdrop)
+        // full-screen control bar (needed here: the glass bar refracts the same light as the picture)
         let fs_bar = Rect::from_min_max(Pos2::new(full.left() + 40.0, full.bottom() - ctrl_h - 24.0), Pos2::new(full.right() - 40.0, full.bottom() - 24.0));
         let mut glass_fx: Option<(prism_shell::eframe::glow::Texture, prism_shell::refract::Params)> = None;
         if let Some(mpv) = &self.mpv {
@@ -1168,30 +2098,37 @@ impl eframe::App for App {
                 let ppp = ctx.pixels_per_point();
                 let sz = [(pic.width() * ppp) as i32, (pic.height() * ppp) as i32];
                 if let Some(id) = self.surf.update(frame, mpv, sz) {
-                    if fs && classic() {
-                        ui.painter().rect_filled(full, CornerRadius::ZERO, video_bg()); // classic: plain dark surround, no refracted light
-                    } else if fs {
+                    if fs && !glassy {
+                        ui.painter().rect_filled(full, CornerRadius::ZERO, if self.p.fs_frame { video_bg() } else { Color32::BLACK }); // classic: plain surround
+                    } else if fs || ambient {
                         if let Some(aid) = self.surf.ambient(frame) {
-                            let px = |r: Rect| [r.left() * ppp, r.top() * ppp, r.right() * ppp, r.bottom() * ppp];
-                            let prm = prism_shell::refract::Params {
-                                screen_px: [full.width() * ppp, full.height() * ppp],
-                                pic: px(pic),
-                                bar: px(fs_bar),
-                                bar_r: 22.0 * ppp,
-                                dark: dark(),
-                            };
-                            let shader = match (frame.gl(), self.surf.ambient_mip()) {
-                                (Some(gl), Some(t)) if self.refract.ensure(gl) => self.refract.shape(full, t, 0.0, prm).map(|sh| (sh, t)),
-                                _ => None,
-                            };
-                            if let Some((sh, t)) = shader {
-                                ui.painter().add(sh);
-                                glass_fx = Some((t, prm));
+                            if ambient {
+                                ambient_glow(ui.painter(), pic, aid, if dark() { 0.85 } else { 0.7 });
                             } else {
-                                refract_backdrop(ui.painter(), full, aid);
+                                let px = |r: Rect| [r.left() * ppp, r.top() * ppp, r.right() * ppp, r.bottom() * ppp];
+                                let prm = prism_shell::refract::Params {
+                                    screen_px: [full.width() * ppp, full.height() * ppp],
+                                    pic: px(pic),
+                                    bar: px(fs_bar),
+                                    bar_r: 22.0 * ppp,
+                                    dark: dark(),
+                                    plain: !fs_frame,
+                                };
+                                let ready = match (frame.gl(), self.surf.ambient_mip()) {
+                                    (Some(gl), Some(t)) if self.refract.ensure(gl) => Some(t),
+                                    _ => None,
+                                };
+                                if fs_frame {
+                                    if let Some(sh) = ready.and_then(|t| self.refract.shape(full, t, 0.0, prm)) {
+                                        ui.painter().add(sh);
+                                    } else {
+                                        refract_backdrop(ui.painter(), full, aid);
+                                    }
+                                    ui.painter().add(egui::Shadow { offset: [0, 18], blur: 60, spread: 6, color: rgba(0, 0, 0, 0.55) }.as_shape(pic, vr));
+                                }
+                                glass_fx = ready.map(|t| (t, prm));
                             }
                         }
-                        ui.painter().add(egui::Shadow { offset: [0, 18], blur: 60, spread: 6, color: rgba(0, 0, 0, 0.55) }.as_shape(pic, vr));
                     }
                     let shape = egui::epaint::RectShape::filled(pic, vr, Color32::WHITE).with_texture(id, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)));
                     ui.painter().add(shape);
@@ -1199,38 +2136,77 @@ impl eframe::App for App {
                 mpv.report_swap();
             }
         }
-        // click on video: toggle pause; double-click: fullscreen; wheel: volume
-        // (registered before the empty-state buttons so those buttons stay clickable)
-        let vresp = ui.interact(video, ui.scope_id().with("video"), Sense::click());
+        // click on video: toggle pause; double-click: full screen (mini player: back to the window);
+        // wheel: volume; Ctrl + wheel: zoom at the mouse; drag: pan the zoomed picture (mini player: move the window)
+        // (registered before the start-screen buttons so those buttons stay clickable)
+        let vresp = ui.interact(video, ui.scope_id().with("video"), Sense::click_and_drag());
         if (!self.loaded && self.list.is_empty()) || self.mpv.is_none() {
             self.empty_state(ui, video);
         } else {
             if vresp.double_clicked() {
                 self.toggle_pause(); // undo the single click
-                self.fullscreen(&ctx, !fs);
+                if mini {
+                    self.exit_mini(&ctx);
+                } else {
+                    self.fullscreen(&ctx, !fs);
+                }
             } else if vresp.clicked() && self.loaded {
                 self.toggle_pause();
             }
+            if mini && vresp.drag_started() {
+                ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+            } else if self.zoom > 0.001 && vresp.dragged() {
+                if let Some(d) = dims {
+                    let base = if self.crop { cover(pic, d) } else { fit(pic, d) };
+                    let s = 2f32.powf(self.zoom);
+                    let dd = vresp.drag_delta();
+                    let pan = (self.pan.0 + dd.x / (base.width() * s), self.pan.1 + dd.y / (base.height() * s));
+                    self.set_zoom(self.zoom, pan);
+                }
+            }
             if vresp.hovered() {
-                let dy = ctx.input(|i| i.smooth_scroll_delta.y);
-                if dy.abs() > 0.5 {
+                let (dy, zd, hp) = ctx.input(|i| (i.smooth_scroll_delta.y, i.zoom_delta(), i.pointer.hover_pos()));
+                if (zd - 1.0).abs() > 0.001 && self.loaded && dims.is_some() {
+                    if let Some(hp) = hp {
+                        self.zoom_at(pic, hp, zd);
+                    }
+                } else if dy.abs() > 0.5 {
                     self.set_volume(self.vol + if dy > 0.0 { 5.0 } else { -5.0 });
+                }
+                if self.zoom > 0.001 {
+                    ctx.set_cursor_icon(if vresp.dragged() { egui::CursorIcon::Grabbing } else { egui::CursorIcon::Grab });
                 }
             }
         }
+        if self.zoom > 0.001 && self.loaded {
+            self.zoom_map(ui, pic.intersect(video), dims);
+        }
         if self.bad.is_some() && !self.loaded {
             self.bad_file_card(ui, video);
-        } else if self.loaded && self.eof && self.paused && !self.loop_one && !self.card_hidden && self.ab.0.is_none() {
-            self.end_card(ui, if fs { pic } else { video });
+        } else if self.loaded && self.eof && self.paused && !self.loop_one && !self.card_hidden && self.ab.0.is_none() && !mini {
+            self.end_card(ui, if fs { pic.intersect(full) } else { video });
         }
-        if fs && !show_ctrl {
+        // "skip intro" / "next episode" (bottom right, above the controls)
+        if let Some((label, target)) = self.skip_offer() {
+            let skipped_once = target.is_some() && self.intro_done && self.folder_mem().map(|f| f.auto_skip).unwrap_or(false);
+            if !skipped_once && !mini {
+                let bottom = if fs { fs_bar.top() - 16.0 } else { video.bottom() - 16.0 };
+                let r = Rect::from_min_max(Pos2::new(video.right() - 260.0, bottom - 40.0), Pos2::new(video.right() - if fs { 40.0 } else { 16.0 }, bottom));
+                let mut su = ui.new_child(egui::UiBuilder::new().max_rect(r).layout(egui::Layout::right_to_left(egui::Align::Center)));
+                if pill_sized(&mut su, Some("skip"), label, Kind::Primary, 38.0).clicked() {
+                    self.do_skip(target);
+                }
+            }
+        }
+        if (fs || mini) && !show_ctrl {
             ctx.set_cursor_icon(egui::CursorIcon::None);
         }
         // toast
         if let Some((s, at)) = &self.toast {
             if at.elapsed() < Duration::from_millis(1600) {
-                let g = ui.painter().layout_no_wrap(s.clone(), bold(13.0), ink());
-                let r = Rect::from_center_size(Pos2::new(video.center().x, video.top() + 34.0), g.size() + Vec2::new(30.0, 14.0));
+                let g = one_line(ui, s, bold(13.0), ink(), (video.width() - 70.0).max(80.0));
+                let y = if fs && show_ctrl { full.top() + 96.0 } else { video.top() + 34.0 };
+                let r = Rect::from_center_size(Pos2::new(video.center().x, y), g.size() + Vec2::new(30.0, 14.0));
                 glass_strong_paint(ui.painter(), r, 18);
                 ui.painter().circle_filled(Pos2::new(r.left() + 13.0, r.center().y), 4.0, OK);
                 ui.painter().galley(Pos2::new(r.left() + 22.0, r.center().y - g.size().y / 2.0), g, ink());
@@ -1239,7 +2215,7 @@ impl eframe::App for App {
                 self.toast = None;
             }
         }
-        if !fs {
+        if !fs && !mini {
             let crumb = if self.list.len() > 1 { format!("{}  ·  {}/{}", self.title, self.idx + 1, self.list.len()) } else { self.title.clone() };
             let mut open = false;
             self.shell.titlebar(ui, tb, &crumb, |ui| {
@@ -1255,16 +2231,24 @@ impl eframe::App for App {
                 self.side_panel(ui, sr);
             }
         }
-        if show_ctrl {
+        if mini {
+            if show_ctrl && ctx.input(|i| i.pointer.has_pointer()) {
+                self.mini_overlay(ui, full, &ctx);
+            }
+            if show_ctrl && !self.paused {
+                ctx.request_repaint_after(Duration::from_millis(2300));
+            }
+        } else if show_ctrl {
             let cr = if fs {
                 fs_bar
             } else {
                 Rect::from_min_max(Pos2::new(full.left() + m, full.bottom() - m - ctrl_h), Pos2::new(full.right() - m, full.bottom() - m))
             };
             if fs {
+                self.fs_top(ui, full);
                 let p = ui.painter();
                 p.add(shadow().as_shape(cr, CornerRadius::same(22)));
-                // liquid glass like Prism Rec's floating bar: the video's light bent through the pill
+                // liquid glass like Prism Rec's floating bar: the picture's light bent through the pill
                 let glass = glass_fx.and_then(|(t, prm)| self.refract.shape(cr.expand(2.0), t, 1.0, prm));
                 if let Some(sh) = glass {
                     p.add(sh);
@@ -1282,6 +2266,7 @@ impl eframe::App for App {
         if fs && show_ctrl && !self.paused {
             ctx.request_repaint_after(Duration::from_millis(2300));
         }
+        self.media_state();
         let mut save = || {};
         self.shell.keys_sheet(&ctx);
         self.shell.about(&ctx, &mut save);
@@ -1289,11 +2274,330 @@ impl eframe::App for App {
         if self.shell.lang_changed {
             self.shell.lang_changed = false;
             self.refresh_info();
+            self.home = None;
         }
         if ctx.input(|i| i.viewport().close_requested()) {
+            if self.mini.is_some() {
+                if let Some(r) = ctx.input(|i| i.viewport().outer_rect) {
+                    self.p.mini_rect = Some([r.left(), r.top(), r.width(), r.height()]);
+                }
+            }
             self.save();
+            if let Some(f) = self.cover_file.take() {
+                let _ = std::fs::remove_file(f);
+            }
         }
     }
+}
+
+impl App {
+    /// Test hook: with PRISM_SHOTDIR set, F9 saves what the window shows (egui's own screenshot → BMP).
+    /// Test hook: PRISM_ACTFILE=<file> — each line is an action run once (the file is deleted after reading).
+    fn test_acts(&mut self, ctx: &egui::Context) {
+        let Some(f) = std::env::var_os("PRISM_ACTFILE") else { return };
+        ctx.request_repaint_after(Duration::from_millis(250));
+        let Ok(txt) = std::fs::read_to_string(&f) else { return };
+        let _ = std::fs::remove_file(&f);
+        for line in txt.lines().map(str::trim).filter(|l| !l.is_empty()) {
+            let mut it = line.split(':');
+            let a = it.next().unwrap_or("");
+            let n = |x: Option<&str>| x.and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.0);
+            match a {
+                "sleep" => self.cycle_sleep(1),
+                "sleepoff" => self.cycle_sleep(-1),
+                "mini" => self.toggle_mini(ctx),
+                "crop" => self.toggle_crop(),
+                "seek" => self.seek_abs(n(it.next()) as f64, true),
+                "pause" => {
+                    if !self.paused {
+                        self.toggle_pause()
+                    }
+                }
+                "zoom" => {
+                    // zoom:<factor>:<x frac>:<y frac> of the picture
+                    let (fct, x, y) = (n(it.next()), n(it.next()), n(it.next()));
+                    let r = self.last_pic;
+                    self.zoom_at(r, Pos2::new(r.left() + r.width() * x, r.top() + r.height() * y), fct);
+                }
+                "eq" => {
+                    let i = n(it.next()) as usize;
+                    if let Some((_, g)) = EQ_PRESETS.get(i) {
+                        self.p.eq = *g;
+                        self.apply_af();
+                    }
+                }
+                "night" => {
+                    self.p.night = !self.p.night;
+                    self.apply_af();
+                }
+                "intro" => {
+                    let (a, b) = (n(it.next()) as f64, n(it.next()) as f64);
+                    if let Some(fm) = self.folder_mem_mut() {
+                        fm.intro = Some((a, b));
+                    }
+                }
+                "credits" => {
+                    let c = n(it.next()) as f64;
+                    if let Some(fm) = self.folder_mem_mut() {
+                        fm.credits = Some(c);
+                    }
+                }
+                "auto" => {
+                    if let Some(fm) = self.folder_mem_mut() {
+                        fm.auto_skip = !fm.auto_skip;
+                    }
+                }
+                "fsframe" => self.p.fs_frame = !self.p.fs_frame,
+                "quality" => {
+                    self.p.quality = n(it.next()) as u8;
+                    self.apply_quality();
+                }
+                "stats" => {
+                    if let Some(m) = &self.mpv {
+                        let g = |k: &str| m.get_str(k).unwrap_or_default();
+                        plog(format!(
+                            "stats drop={} delayed={} mistimed={} vsync={} fps={} sync_active={} scale={} af=[{}] zoom={} pan={:?} speed={}",
+                            g("frame-drop-count"),
+                            g("vo-delayed-frame-count"),
+                            g("mistimed-frame-count"),
+                            g("video-sync"),
+                            g("display-fps"),
+                            g("display-sync-active"),
+                            g("scale"),
+                            g("af"),
+                            self.zoom,
+                            self.pan,
+                            self.speed
+                        ));
+                    }
+                }
+                "side" => self.p.side = !self.p.side,
+                "tab" => self.p.tab = n(it.next()) as usize,
+                "close" => ctx.send_viewport_cmd(ViewportCommand::Close),
+                _ => plog(format!("unknown act {line}")),
+            }
+            plog(format!("act {line}"));
+        }
+    }
+
+    fn test_shots(&mut self, ctx: &egui::Context) {
+        let Some(dir) = std::env::var_os("PRISM_SHOTDIR") else { return };
+        if !ctx.input(|i| i.key_pressed(Key::F9)) {
+            return;
+        }
+        ctx.request_screenshot(move |img| {
+            let n = std::fs::read_dir(&dir).map(|d| d.count()).unwrap_or(0);
+            let f = PathBuf::from(&dir).join(format!("shot-{n:03}.bmp"));
+            let (w, h) = (img.size[0] as u32, img.size[1] as u32);
+            let mut b: Vec<u8> = Vec::with_capacity((w * h * 4 + 54) as usize);
+            b.extend_from_slice(b"BM");
+            b.extend_from_slice(&(54 + w * h * 4).to_le_bytes());
+            b.extend_from_slice(&[0; 4]);
+            b.extend_from_slice(&54u32.to_le_bytes());
+            b.extend_from_slice(&40u32.to_le_bytes());
+            b.extend_from_slice(&(w as i32).to_le_bytes());
+            b.extend_from_slice(&(-(h as i32)).to_le_bytes());
+            b.extend_from_slice(&1u16.to_le_bytes());
+            b.extend_from_slice(&32u16.to_le_bytes());
+            b.extend_from_slice(&[0; 24]);
+            for c in &img.pixels {
+                b.extend_from_slice(&[c.b(), c.g(), c.r(), 255]);
+            }
+            let _ = std::fs::write(&f, b);
+            plog(format!("shot {}", f.display()));
+        });
+    }
+
+    /// Media keys, the Windows media panel and the taskbar buttons → player actions.
+    fn media_commands(&mut self) {
+        let cmds = self.win.as_ref().map(|w| w.commands()).unwrap_or_default();
+        for c in cmds {
+            plog(format!("media cmd {c:?}"));
+            match c {
+                winmedia::Cmd::Play if self.paused || !self.loaded => self.toggle_pause(),
+                winmedia::Cmd::Pause if !self.paused => self.toggle_pause(),
+                winmedia::Cmd::Toggle => self.toggle_pause(),
+                winmedia::Cmd::Stop => {
+                    if let Some(m) = &self.mpv {
+                        m.set_flag("pause", true);
+                        m.command(&["seek", "0", "absolute"]);
+                    }
+                }
+                winmedia::Cmd::Next => self.next(1),
+                winmedia::Cmd::Prev => {
+                    if self.pos > 5.0 || self.idx == 0 {
+                        self.seek_abs(0.0, true);
+                    } else {
+                        self.next(-1);
+                    }
+                }
+                winmedia::Cmd::SeekTo(t) => self.seek_abs(t, true),
+                _ => {}
+            }
+            if let Some(w) = &mut self.win {
+                w.poke();
+            }
+        }
+    }
+
+    /// Tell Windows what is playing; ask for a cover frame once per file.
+    fn media_state(&mut self) {
+        if self.win.is_none() {
+            return;
+        }
+        let st = winmedia::State {
+            loaded: self.loaded,
+            playing: self.loaded && !self.paused,
+            title: self.title.clone(),
+            audio_only: self.loaded && self.video_dims().is_none(),
+            has_prev: self.idx > 0,
+            has_next: self.idx + 1 < self.list.len(),
+            dur: self.dur,
+        };
+        if self.loaded && !self.cover_asked && self.dur > 0.0 {
+            self.cover_asked = true;
+            if let Some(path) = self.list.get(self.idx).cloned() {
+                if let Some(f) = self.cover_file.take() {
+                    let _ = std::fs::remove_file(f);
+                }
+                let n = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+                let j = std::env::temp_dir().join(format!("prism-player-cover-{n}.jpg"));
+                self.cover_file = Some(j.clone());
+                self.thumbs.push(thumbs::Job { tag: thumbs::Tag::Cover, path, t: (self.dur * 0.1).min(30.0), w: 320, jpeg: Some(j) }, false);
+            }
+        }
+        let pos = self.pos;
+        if let Some(w) = &mut self.win {
+            w.update(&st, pos);
+        }
+    }
+
+    /// Full screen, top: what is playing, which one of the list, the clock and when it will end.
+    fn fs_top(&mut self, ui: &mut Ui, full: Rect) {
+        let p = ui.painter();
+        let h = 84.0;
+        let mut mesh = egui::Mesh::default();
+        let top = Color32::from_black_alpha(150);
+        let bot = Color32::from_black_alpha(0);
+        for (pos, c) in [(full.left_top(), top), (full.right_top(), top), (Pos2::new(full.right(), full.top() + h), bot), (Pos2::new(full.left(), full.top() + h), bot)] {
+            mesh.vertices.push(egui::epaint::Vertex { pos, uv: egui::epaint::WHITE_UV, color: c });
+        }
+        mesh.add_triangle(0, 1, 2);
+        mesh.add_triangle(0, 2, 3);
+        p.add(egui::Shape::mesh(mesh));
+        let (hh, mm) = winmedia::local_hm();
+        let mut right = format!("{hh:02}:{mm:02}");
+        if self.loaded && self.dur > 0.0 && self.speed > 0.0 {
+            let left = ((self.dur - self.pos).max(0.0) / self.speed) as u32;
+            let end = hh * 60 + mm + (left + 59) / 60;
+            right = format!("{} · {right}", t!("จบเวลา {}", format!("{:02}:{:02}", (end / 60) % 24, end % 60)));
+        }
+        let rg = p.layout_no_wrap(right, bold(14.0), Color32::from_rgb(0xee, 0xf1, 0xff));
+        let rx = full.right() - 40.0 - rg.size().x;
+        p.galley(Pos2::new(rx, full.top() + 26.0), rg, Color32::WHITE);
+        let mut title = self.title.clone();
+        if self.list.len() > 1 {
+            title = format!("{title}   {}/{}", self.idx + 1, self.list.len());
+        }
+        let g = one_line(ui, &title, bold(17.0), Color32::WHITE, (rx - full.left() - 80.0).max(60.0));
+        ui.painter().galley(Pos2::new(full.left() + 40.0, full.top() + 24.0), g, Color32::WHITE);
+    }
+
+    /// Mini player: compact controls over the picture (seek bar, play, ±10 s, back to the window).
+    fn mini_overlay(&mut self, ui: &mut Ui, full: Rect, ctx: &egui::Context) {
+        let p = ui.painter();
+        let h = 64.0;
+        let mut mesh = egui::Mesh::default();
+        let top = Color32::from_black_alpha(0);
+        let bot = Color32::from_black_alpha(170);
+        for (pos, c) in [(Pos2::new(full.left(), full.bottom() - h), top), (Pos2::new(full.right(), full.bottom() - h), top), (full.right_bottom(), bot), (full.left_bottom(), bot)] {
+            mesh.vertices.push(egui::epaint::Vertex { pos, uv: egui::epaint::WHITE_UV, color: c });
+        }
+        mesh.add_triangle(0, 1, 2);
+        mesh.add_triangle(0, 2, 3);
+        p.add(egui::Shape::mesh(mesh));
+        let seek = Rect::from_min_max(Pos2::new(full.left() + 12.0, full.bottom() - 46.0), Pos2::new(full.right() - 12.0, full.bottom() - 34.0));
+        self.seekbar(ui, seek);
+        let row = Rect::from_min_max(Pos2::new(full.left() + 6.0, full.bottom() - 32.0), Pos2::new(full.right() - 6.0, full.bottom() - 2.0));
+        let mut cu = ui.new_child(egui::UiBuilder::new().max_rect(row).layout(egui::Layout::left_to_right(egui::Align::Center)));
+        cu.spacing_mut().item_spacing.x = 2.0;
+        if mini_btn(&mut cu, if self.paused { "play" } else { "pause" }, t!("เล่น / หยุดชั่วคราว (Space)")).clicked() {
+            self.toggle_pause();
+        }
+        if mini_btn(&mut cu, "back", t!("ย้อน 10 วินาที (J)")).clicked() {
+            self.seek_rel(-10.0);
+        }
+        if mini_btn(&mut cu, "fwd", t!("ข้าม 10 วินาที (L)")).clicked() {
+            self.seek_rel(10.0);
+        }
+        cu.add_space(6.0);
+        cu.label(egui::RichText::new(format!("{} / {}", fmt_time(self.pos, false), fmt_time(self.dur, false))).size(11.5).color(Color32::from_rgb(0xee, 0xf1, 0xff)));
+        // top right: back to the normal window
+        let br = Rect::from_center_size(Pos2::new(full.right() - 22.0, full.top() + 22.0), Vec2::splat(30.0));
+        ui.painter().circle_filled(br.center(), 16.0, Color32::from_black_alpha(130));
+        let mut bu = ui.new_child(egui::UiBuilder::new().max_rect(br));
+        if mini_btn(&mut bu, "unfit", t!("กลับหน้าต่างปกติ (Esc · ดับเบิลคลิก)")).clicked() {
+            self.exit_mini(ctx);
+        }
+    }
+
+    /// While zoomed: where in the picture you are, and a button back to 100 %.
+    fn zoom_map(&mut self, ui: &mut Ui, pic: Rect, dims: Option<(f32, f32)>) {
+        let Some(d) = dims else { return };
+        let w = 120.0f32;
+        let h = (w * d.1 / d.0).min(120.0);
+        let r = Rect::from_min_size(Pos2::new(pic.left() + 16.0, pic.top() + 16.0), Vec2::new(w, h));
+        let p = ui.painter();
+        p.rect_filled(r, CornerRadius::same(6), Color32::from_black_alpha(140));
+        p.rect_stroke(r, CornerRadius::same(6), Stroke::new(1.0, rgba(255, 255, 255, 0.5)), egui::StrokeKind::Inside);
+        let s = 2f32.powf(self.zoom);
+        let c = Pos2::new(r.center().x - self.pan.0 * r.width(), r.center().y - self.pan.1 * r.height());
+        let v = Rect::from_center_size(c, r.size() / s).intersect(r);
+        p.rect_filled(v, CornerRadius::same(3), rgba(255, 255, 255, 0.18));
+        p.rect_stroke(v, CornerRadius::same(3), Stroke::new(1.5, Color32::WHITE), egui::StrokeKind::Inside);
+        let br = Rect::from_min_size(Pos2::new(r.left(), r.bottom() + 6.0), Vec2::new(w + 40.0, 26.0));
+        let mut bu = ui.new_child(egui::UiBuilder::new().max_rect(br).layout(egui::Layout::left_to_right(egui::Align::Center)));
+        if chip(&mut bu, &format!("{:.0}%  ×", s * 100.0), true).on_hover_text(t!("กลับ 100% (Ctrl+0)")).clicked() {
+            self.set_zoom(0.0, (0.0, 0.0));
+        }
+    }
+}
+
+/// White icon button for controls drawn straight over the picture (mini player): readable on any frame.
+fn mini_btn(ui: &mut Ui, icon: &str, tip: &str) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::click());
+    if resp.hovered() {
+        ui.painter().rect_filled(rect, CornerRadius::same(10), rgba(255, 255, 255, 0.18));
+    }
+    icons::paint(ui, rect, icon, 18.0, Color32::WHITE);
+    resp.on_hover_text(tip)
+}
+
+/// Light spilling out of the picture (YouTube-style "ambient" in the normal window): a tiny blurred copy of the
+/// frame stretched past the picture's edges, fading to nothing. Textured mesh only — no shader, no animation.
+fn ambient_glow(p: &egui::Painter, pic: Rect, tex: egui::TextureId, strength: f32) {
+    let g = (pic.width().min(pic.height()) * 0.22).clamp(24.0, 90.0);
+    // 4×4 grid: outer ring fades to nothing, the inner ring hugs the picture's edge
+    let xs = [pic.left() - g, pic.left() - g * 0.35, pic.right() + g * 0.35, pic.right() + g];
+    let ys = [pic.top() - g, pic.top() - g * 0.35, pic.bottom() + g * 0.35, pic.bottom() + g];
+    let ux = |x: f32| (x - pic.left()) / pic.width();
+    let uy = |y: f32| (y - pic.top()) / pic.height();
+    let mut m = egui::Mesh::with_texture(tex);
+    for (j, y) in ys.iter().enumerate() {
+        for (i, x) in xs.iter().enumerate() {
+            let inner = (1..=2).contains(&i) && (1..=2).contains(&j);
+            let k = if inner { (strength * 0.6 * 255.0) as u8 } else { 0 };
+            m.vertices.push(egui::epaint::Vertex { pos: Pos2::new(*x, *y), uv: Pos2::new(ux(*x), uy(*y)), color: Color32::from_rgba_premultiplied(k, k, k, k) });
+        }
+    }
+    for j in 0..3u32 {
+        for i in 0..3u32 {
+            let q = j * 4 + i;
+            m.add_triangle(q, q + 1, q + 5);
+            m.add_triangle(q, q + 5, q + 4);
+        }
+    }
+    p.add(egui::Shape::mesh(m));
 }
 
 fn track_name(t: &prism_shell::mpv::Track) -> String {
@@ -1317,6 +2621,41 @@ fn next_speed(s: f64, dir: i32) -> f64 {
     } else {
         STEPS.iter().rev().copied().find(|x| *x < s - 0.001).unwrap_or(0.25)
     }
+}
+
+/// Drop entries from a remembered map once it grows past `n` (any order — it only bounds the file size).
+fn cap<V>(m: &mut HashMap<String, V>, n: usize) {
+    if m.len() > n {
+        let keys: Vec<String> = m.keys().take(m.len() - n).cloned().collect();
+        for k in keys {
+            m.remove(&k);
+        }
+    }
+}
+
+/// Test log (`PRISM_PLOG=<file>`): one line per notable event.
+pub fn plog(s: impl AsRef<str>) {
+    if let Some(f) = std::env::var_os("PRISM_PLOG") {
+        use std::io::Write;
+        if let Ok(mut h) = std::fs::OpenOptions::new().create(true).append(true).open(f) {
+            let _ = writeln!(h, "{}", s.as_ref());
+        }
+    }
+}
+
+fn folder_key(p: &Path) -> String {
+    p.parent().map(|d| d.to_string_lossy().to_lowercase()).unwrap_or_default()
+}
+
+/// The largest rect of shape `d` (w, h) inside `area`, centred.
+fn fit(area: Rect, d: (f32, f32)) -> Rect {
+    let s = (area.width() / d.0).min(area.height() / d.1);
+    Rect::from_center_size(area.center(), Vec2::new(d.0 * s, d.1 * s))
+}
+/// The smallest rect of shape `d` that covers `area`, centred.
+fn cover(area: Rect, d: (f32, f32)) -> Rect {
+    let s = (area.width() / d.0).max(area.height() / d.1);
+    Rect::from_center_size(area.center(), Vec2::new(d.0 * s, d.1 * s))
 }
 
 fn is_ext(p: &Path, list: &[&str]) -> bool {

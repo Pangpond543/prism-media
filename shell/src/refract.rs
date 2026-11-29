@@ -15,6 +15,8 @@ pub struct Params {
     pub bar: [f32; 4],
     pub bar_r: f32,
     pub dark: bool,
+    /// true = nothing around the picture (full screen "fill": black bars), the glass bar only bends the picture
+    pub plain: bool,
 }
 
 #[derive(Default)]
@@ -38,6 +40,7 @@ uniform vec4 bar;
 uniform float barR;
 uniform float mode;
 uniform float dark;
+uniform float plain;
 out vec4 o;
 
 vec3 tap(vec2 uv, float l) { return textureLod(amb, clamp(uv, 0.0, 1.0), l).rgb; }
@@ -54,6 +57,7 @@ vec3 blur(vec2 uv, float l, float rad) {
 
 // light leaving the picture and bending outward through the glass around it
 vec3 back(vec2 p) {
+    if (plain > 0.5) return vec3(0.0);
     vec2 c = (pic.xy + pic.zw) * 0.5;
     vec2 s = max(pic.zw - pic.xy, vec2(1.0));
     vec2 d = (p - c) / s;
@@ -231,6 +235,7 @@ impl Refract {
                 gl.uniform_1_f32(u("barR").as_ref(), p.bar_r);
                 gl.uniform_1_f32(u("mode").as_ref(), mode);
                 gl.uniform_1_f32(u("dark").as_ref(), if p.dark { 1.0 } else { 0.0 });
+                gl.uniform_1_f32(u("plain").as_ref(), if p.plain { 1.0 } else { 0.0 });
                 gl.draw_arrays(glow::TRIANGLES, 0, 3);
                 gl.bind_vertex_array(None);
                 gl.bind_texture(glow::TEXTURE_2D, None);

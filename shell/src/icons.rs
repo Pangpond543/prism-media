@@ -78,6 +78,20 @@ pub fn body(name: &str) -> &'static str {
         "keyboard" => r#"<rect x="2.5" y="6" width="19" height="12" rx="2.5"/><path d="M6 9.5h.01M9 9.5h.01M12 9.5h.01M15 9.5h.01M18 9.5h.01M6 12.5h.01M9 12.5h.01M12 12.5h.01M15 12.5h.01M18 12.5h.01M8 15h8"/>"#,
         "home" => r#"<path d="M4 11l8-6.5 8 6.5M6 9.5v9.5h12V9.5"/>"#,
         "fade" => r#"<path d="M3.5 18.5L10 6h4l6.5 12.5"/><path d="M7 12h10"/>"#,
+        "pip" => r#"<rect x="3" y="5" width="18" height="14" rx="2.5"/><rect x="11.5" y="11.5" width="7" height="5" rx="1.2"/>"#,
+        "skip" => r#"<path d="M5 6l7 6-7 6zM12 6l7 6-7 6zM20 5.5v13"/>"#,
+        // Prism Studio advanced editor
+        "key" => r#"<path d="M12 3.5l8.5 8.5-8.5 8.5L3.5 12z"/>"#,
+        "graph" => r#"<path d="M3.5 19.5h17M3.5 19.5V4.5"/><path d="M6 16c4 0 4-9 8-9s3 5 6 5"/>"#,
+        "lock" => r#"<rect x="5.5" y="10.5" width="13" height="9.5" rx="2"/><path d="M8.5 10.5V8a3.5 3.5 0 0 1 7 0v2.5"/>"#,
+        "unlock" => r#"<rect x="5.5" y="10.5" width="13" height="9.5" rx="2"/><path d="M8.5 10.5V8a3.5 3.5 0 0 1 6.8-1.2"/>"#,
+        "eyeoff" => r#"<path d="M2.5 12s3.5-6.5 9.5-6.5 9.5 6.5 9.5 6.5-3.5 6.5-9.5 6.5S2.5 12 2.5 12z"/><path d="M4 4l16 16"/>"#,
+        "mask" => r#"<rect x="3.5" y="4.5" width="17" height="15" rx="2.5"/><circle cx="12" cy="12" r="4.5"/>"#,
+        "trans" => r#"<rect x="3" y="6" width="9" height="12" rx="1.5"/><rect x="12" y="6" width="9" height="12" rx="1.5"/><path d="M9 12h6M13 10l2 2-2 2"/>"#,
+        "music" => r#"<path d="M9 18V6l10-2v12"/><circle cx="6.5" cy="18" r="2.5"/><circle cx="16.5" cy="16" r="2.5"/>"#,
+        "marker" => r#"<path d="M6 3.5v17M6 4.5h11l-3 4 3 4H6"/>"#,
+        "solo" => r#"<path d="M15.5 8.5c-.6-1.6-2-2.5-3.7-2.5-2 0-3.6 1.2-3.6 3 0 4.2 7.8 2.4 7.8 6.4 0 1.9-1.7 3.1-3.9 3.1-1.9 0-3.4-.9-4.1-2.6"/>"#,
+        "palette" => r#"<path d="M12 3.5a8.5 8.5 0 1 0 0 17c1.3 0 1.8-.9 1.4-1.9-.5-1.2.3-2.4 1.6-2.4h1.7a4.3 4.3 0 0 0 4.3-4.3C21 7.2 17 3.5 12 3.5z"/><circle cx="7.8" cy="11" r="1"/><circle cx="10.5" cy="7.5" r="1"/><circle cx="14.8" cy="7.8" r="1"/>"#,
         _ => r#"<circle cx="12" cy="12" r="7"/>"#,
     }
 }
@@ -111,6 +125,11 @@ fn raster(name: &str, px: u32) -> egui::ColorImage {
         resvg::render(&tree, resvg::tiny_skia::Transform::from_scale(s, s), &mut pm.as_mut());
     }
     egui::ColorImage::from_rgba_premultiplied([px as usize, px as usize], pm.data())
+}
+
+/// Alpha coverage of icon `name` at `px`×`px` (row-major, top-down) — for Win32 icons (taskbar buttons).
+pub fn alpha(name: &str, px: u32) -> Vec<u8> {
+    raster(name, px).pixels.iter().map(|c| c.a()).collect()
 }
 
 /// Paint icon `name` centred in `rect` at `size` points, tinted.

@@ -185,7 +185,12 @@ pub fn apply(c: &Check, step: Arc<Mutex<Step>>) -> Result<String, String> {
     let dst = crate::settings::exe_dir();
     copy_over(&src, &dst).map_err(|_| "copy")?;
     let _ = std::fs::remove_dir_all(&tmp);
-    Ok(v["version"].as_str().unwrap_or(&c.latest).to_string())
+    let ver = v["version"].as_str().unwrap_or(&c.latest).to_string();
+    // installed by Setup.exe → keep the version Windows shows (tools/installer.nsi writes this key)
+    if dst.join("uninstall.exe").is_file() {
+        let _ = hide(Command::new("reg").args(["add", r"HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\PrismMedia", "/v", "DisplayVersion", "/d", &ver, "/f"])).status();
+    }
+    Ok(ver)
 }
 
 fn find_root(dir: &Path) -> Option<PathBuf> {

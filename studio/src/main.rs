@@ -1,6 +1,7 @@
 //! Prism Studio — video & GIF editor: trim, split, crop, rotate, colour, chroma key / AI background
 //! removal, text, and export to MP4 / WebM / MOV / GIF / WebP / APNG / audio.
 #![windows_subsystem = "windows"]
+mod adv;
 mod gif;
 mod inspector;
 mod matte;
@@ -24,11 +25,14 @@ use std::time::{Duration, Instant};
 pub enum Mode {
     Edit,
     Gif,
+    Adv,
 }
 
 pub enum Msg {
     Probed(Result<Media, (PathBuf, String)>, bool, Option<f64>),
     Thumbs(PathBuf, Vec<(usize, usize, Vec<u8>)>),
+    /// clip id, colour (None = no screen colour found), picked by the eyedropper (false = auto-detect)
+    KeyColor(u64, Option<[u8; 3]>, bool),
 }
 
 pub struct App {
@@ -65,6 +69,7 @@ pub struct App {
     pub hw: Arc<Mutex<Option<Option<&'static str>>>>,
     pub toast: Option<(String, Instant, bool)>,
     pub gif: gif::GifStudio,
+    pub adv: adv::AdvState,
     pub video_rect: Rect,
     pub drag_clip: Option<(usize, f32)>,
     pub trim_drag: Option<(usize, bool, f64, f64)>,
@@ -74,6 +79,13 @@ pub struct App {
     pub focus_sync: bool,
     pub shell_ctx: Option<egui::Context>,
     pub auto_done: bool,
+    /// preview the key as black/white
+    pub key_matte: bool,
+    /// a key-colour sample is running
+    pub key_busy: bool,
+    /// test hook PRISM_SHOT: app start time + screenshots requested so far
+    pub started: Instant,
+    pub shot_sent: u32,
 }
 
 impl App {
@@ -161,6 +173,7 @@ impl App {
             hw,
             toast: None,
             gif: gif::GifStudio::default(),
+            adv: adv::AdvState::default(),
             video_rect: Rect::NOTHING,
             drag_clip: None,
             trim_drag: None,
@@ -168,8 +181,12 @@ impl App {
             vol: 100.0,
             proj_path: None,
             focus_sync: false,
-            shell_ctx: None,
+            shell_ctx: Some(cc.egui_ctx.clone()),
             auto_done: false,
+            key_matte: false,
+            key_busy: false,
+            started: Instant::now(),
+            shot_sent: 0,
         };
         // command line: files [--at seconds] [--gif]
         let mut at = None;
@@ -182,6 +199,8 @@ impl App {
                 at = it.next().and_then(|v| v.to_string_lossy().parse::<f64>().ok()).filter(|t| t.is_finite() && *t >= 0.0);
             } else if s == "--gif" {
                 to_gif = true;
+            } else if s == "--adv" {
+                app.mode = Mode::Adv;
             } else if s.starts_with("--tab=") {
                 app.tab = s[6..].parse().unwrap_or(0);
             } else {
@@ -225,13 +244,21 @@ impl App {
         }
         self.probing += 1;
         let tx = self.tx.clone();
+        // wake the UI when results arrive (it sleeps while nothing moves; a dropped file used to appear only after a mouse move)
+        let ctx = self.shell_ctx.clone();
         std::thread::spawn(move || {
             let r = media::probe(&p).map_err(|e| (p.clone(), e));
             let thumbs_for = r.as_ref().ok().cloned();
             let _ = tx.send(Msg::Probed(r, add, at));
+            if let Some(c) = &ctx {
+                c.request_repaint();
+            }
             if let Some(m) = thumbs_for {
                 let th = media::thumbs(&m, 10, 72);
                 let _ = tx.send(Msg::Thumbs(m.path.clone(), th));
+                if let Some(c) = &ctx {
+                    c.request_repaint();
+                }
             }
         });
     }
@@ -248,6 +275,11 @@ impl App {
     }
 
     pub fn add_clip(&mut self, m: &Media) {
+        if self.mode == Mode::Adv {
+            // advanced editor: drop it at the playhead on a free track
+            self.adv.add_media(m);
+            return;
+        }
         if self.proj.clips.is_empty() {
             let d = if m.is_image { 5.0 } else { m.dur.max(1.0) } as f32;
             self.tl_zoom = ((self.video_rect.width().max(600.0) + 560.0) / d).clamp(2.0, 800.0) * 0.85;
@@ -270,7 +302,9 @@ impl App {
                     if self.mode == Mode::Gif && self.gif.src.is_none() {
                         self.gif.set_source(media.clone(), 0.0, media.dur.min(6.0), None);
                     }
-                    if add && self.mode == Mode::Edit {
+                    if add && self.mode == Mode::Adv {
+                        self.add_clip(&media);
+                    } else if add && self.mode == Mode::Edit {
                         self.add_clip(&media);
                         if let Some(t) = at {
                             let start = self.proj.start_of(self.proj.clips.len() - 1);
@@ -292,8 +326,88 @@ impl App {
                         .collect();
                     self.thumbs.insert(p, tex);
                 }
+                Msg::KeyColor(id, col, picked) => {
+                    self.key_busy = false;
+                    // ids of the two editors overlap: the mode tells which one asked
+                    if self.mode == Mode::Adv {
+                        match (col, self.adv.p.clip_mut(id)) {
+                            (Some(col), Some(c)) => {
+                                c.key.color = col;
+                                c.key.picked = true;
+                                self.adv.picking = false;
+                                self.toast(if picked { t!("เลือกสีแล้ว") } else { t!("พบสีฉากแล้ว") });
+                            }
+                            (None, _) => self.toast_err(t!("หาสีฉากไม่เจอ — ลองกด \"ดูดสีจากภาพ\" แล้วคลิกที่พื้นหลัง")),
+                            _ => {}
+                        }
+                        continue;
+                    }
+                    match (col, self.proj.clips.iter_mut().find(|c| c.id == id)) {
+                        (Some(col), Some(c)) => {
+                            c.key.color = col;
+                            c.key.picked = true;
+                            self.picking = false;
+                            self.toast(if picked { t!("เลือกสีแล้ว") } else { t!("พบสีฉากแล้ว") });
+                        }
+                        (None, _) => self.toast_err(t!("หาสีฉากไม่เจอ — ลองกด \"ดูดสีจากภาพ\" แล้วคลิกที่พื้นหลัง")),
+                        _ => {}
+                    }
+                }
             }
         }
+    }
+
+    /// Only the crop / flip / rotation of a clip (what the preview shows, before key and colour).
+    fn geometry_vf(c: &Clip) -> String {
+        let mut f = vec![];
+        if let Some([x, y, w, h]) = c.crop {
+            f.push(format!("crop={w}:{h}:{x}:{y}"));
+        }
+        if c.flip_h {
+            f.push("hflip".to_string());
+        }
+        if c.flip_v {
+            f.push("vflip".to_string());
+        }
+        match c.rotate {
+            90 => f.push("transpose=1".into()),
+            180 => f.push("hflip,vflip".into()),
+            270 => f.push("transpose=2".into()),
+            _ => {}
+        }
+        f.join(",")
+    }
+
+    /// Read the key colour from the ORIGINAL frame (not the keyed, graded preview — 1.0.x picked the
+    /// already-keyed pixel mixed with the checkerboard and the key got worse after each pick).
+    /// `at` = point in the displayed frame (0..1); None = auto-detect the screen colour.
+    pub fn sample_key(&mut self, i: usize, at: Option<(f32, f32)>) {
+        let Some(c) = self.proj.clips.get(i).cloned() else { return };
+        if !c.media.has_video {
+            return;
+        }
+        // source time: the playhead when it is on this clip, else the clip's first frame
+        let src_t = match self.proj.locate(self.playhead) {
+            Some((pi, st)) if pi == i => st,
+            _ => c.inp,
+        };
+        let (ow, oh) = c.out_size();
+        let s = (480.0 / ow.max(oh) as f32).min(1.0);
+        let (w, h) = (((ow as f32 * s) as u32).max(8), ((oh as f32 * s) as u32).max(8));
+        let vf = Self::geometry_vf(&c);
+        let tx = self.tx.clone();
+        let ctx = self.shell_ctx.clone();
+        self.key_busy = true;
+        std::thread::spawn(move || {
+            let col = media::grab_vf(&c.media.path, src_t, c.media.is_image, &vf, w, h).and_then(|px| match at {
+                Some((u, v)) => Some(media::avg_rgb(&px, w, h, ((u * w as f32) as u32).min(w - 1), ((v * h as f32) as u32).min(h - 1), 3)),
+                None => media::detect_screen(&px, w, h),
+            });
+            let _ = tx.send(Msg::KeyColor(c.id, col, at.is_some()));
+            if let Some(ctx) = ctx {
+                ctx.request_repaint();
+            }
+        });
     }
 
     // ----------------------------------------------------------------- preview sync
@@ -345,8 +459,10 @@ impl App {
         let Some(i) = self.cur else { return };
         let Some(c) = self.proj.clips.get(i) else { return };
         let skip = self.mode == Mode::Edit && self.tab == 1 && self.sel == Some(i);
-        let vf = render::preview_vf(c, skip);
-        let bg = match (&c.key.active(), &c.key.bg) {
+        let on_key_tab = self.mode == Mode::Edit && self.tab == 3 && self.sel == Some(i);
+        let pv = render::Pv { skip_crop: skip, matte: on_key_tab && self.key_matte, no_key: on_key_tab && self.picking };
+        let vf = render::preview_vf(c, pv);
+        let bg = match (c.key.active() && !pv.matte && !pv.no_key, &c.key.bg) {
             (true, Bg::Color(col)) => format!("color#{:02x}{:02x}{:02x}", col[0], col[1], col[2]),
             _ => "tiles".to_string(),
         };
@@ -541,6 +657,8 @@ impl App {
         let path = self.proj_path.clone().or_else(|| rfd::FileDialog::new().add_filter("Prism Studio", &["prismproj"]).set_file_name("project.prismproj").save_file());
         if let Some(p) = path {
             // write next to it, then swap in: a crash / full disk mid-save can't destroy the old project
+            // the advanced timeline is saved in the same file
+            self.proj.adv = self.adv.p.tracks.iter().any(|t| !t.clips.is_empty()).then(|| self.adv.p.clone());
             let tmp = p.with_extension("prismproj.tmp");
             let r = serde_json::to_vec_pretty(&self.proj).map_err(|e| e.to_string()).and_then(|b| std::fs::write(&tmp, b).map_err(|e| e.to_string())).and_then(|_| std::fs::rename(&tmp, &p).map_err(|e| e.to_string()));
             if r.is_err() {
@@ -559,6 +677,12 @@ impl App {
         match std::fs::read(p).ok().and_then(|b| serde_json::from_slice::<Project>(&b).ok()) {
             Some(pr) => {
                 self.proj = pr;
+                if let Some(a) = self.proj.adv.take() {
+                    self.adv.load(a);
+                    if self.proj.clips.is_empty() {
+                        self.mode = Mode::Adv;
+                    }
+                }
                 self.proj.next_id = self.proj.next_id.max(self.proj.clips.iter().map(|c| c.id).max().unwrap_or(0));
                 self.snap = self.proj.clips.clone();
                 self.undo.clear();
@@ -624,6 +748,9 @@ impl App {
         settings::save("studio-export.json", &self.proj.export);
         let hw = self.hw.lock().unwrap().flatten();
         let args = render::export_args(&self.proj, &out, hw);
+        if std::env::var("PRISM_ARGS").is_ok() {
+            eprintln!("ARGS {}", args.iter().map(|a| format!("\"{a}\"")).collect::<Vec<_>>().join(" "));
+        }
         let mut total = self.proj.duration();
         if fmt.animated_image() {
             total /= self.proj.export.gif.speed.max(0.05) as f64;
@@ -641,6 +768,16 @@ impl App {
     // ----------------------------------------------------------------- UI
     fn keys(&mut self, ctx: &egui::Context) {
         if ctx.egui_wants_keyboard_input() {
+            return;
+        }
+        if self.mode == Mode::Adv {
+            match self.adv.keys(ctx) {
+                Some(adv::KeyAct::Save) => self.save_project(),
+                Some(adv::KeyAct::Export) => self.adv_export(None),
+                Some(adv::KeyAct::Import) => self.import_dialog(true),
+                Some(adv::KeyAct::Toast(s, ok)) => self.toast = Some((s, Instant::now(), ok)),
+                None => {}
+            }
             return;
         }
         let (mods, keys): (egui::Modifiers, Vec<Key>) =
@@ -707,7 +844,10 @@ impl App {
                 Key::E if mods.ctrl => self.start_export(),
                 Key::Plus | Key::Equals => self.tl_zoom = (self.tl_zoom * 1.25).min(800.0),
                 Key::Minus => self.tl_zoom = (self.tl_zoom / 1.25).max(2.0),
-                Key::Escape => self.picking = false,
+                Key::Escape => {
+                    self.picking = false;
+                    self.live_key.clear();
+                }
                 _ => {}
             }
         }
@@ -872,13 +1012,10 @@ impl App {
                 ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
                 if vresp.clicked() {
                     if let (Some(p), Some(si)) = (vresp.interact_pointer_pos(), self.sel) {
-                        let ppp = ctx.pixels_per_point();
-                        let x = ((p.x - area.left()) * ppp) as i32;
-                        let y = ((p.y - area.top()) * ppp) as i32;
-                        if let Some(px) = self.surf.read_pixel(frame, x, y) {
-                            self.proj.clips[si].key.color = [px[0], px[1], px[2]];
-                            self.picking = false;
-                            self.toast(t!("เลือกสีแล้ว"));
+                        if dr.contains(p) && !self.key_busy {
+                            let u = (p.x - dr.left()) / dr.width();
+                            let v = (p.y - dr.top()) / dr.height();
+                            self.sample_key(si, Some((u, v)));
                         }
                     }
                 }
@@ -1085,6 +1222,11 @@ impl App {
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        let ui_t0 = Instant::now();
+        let _ui_timer = UiTimer(ui_t0);
+        if std::env::var("PRISM_SPIN").is_ok() {
+            ctx.request_repaint();
+        }
         self.shell_ctx_set(&ctx);
         let focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
         if focused && !self.focus_sync {
@@ -1100,7 +1242,10 @@ impl eframe::App for App {
                         if !self.proj.media.iter().any(|x| x.path == m.path) {
                             self.proj.media.push(m.clone());
                         }
-                        self.gif.set_source(m.clone(), 0.0, m.dur.min(6.0), None);
+                        // first file starts the GIF, the next ones are joined at the end
+                        if let Some(s) = self.gif.drop_media(m) {
+                            self.toast(s);
+                        }
                     }
                     Err(e) => self.toast_err(e),
                 }
@@ -1136,6 +1281,38 @@ impl eframe::App for App {
                 self.inspector(ui, insp);
                 self.timeline(ui, tl);
             }
+            Mode::Adv => {
+                let tl_h = (body.height() * 0.40).clamp(230.0, 460.0);
+                let top = Rect::from_min_max(body.min, Pos2::new(body.right(), body.bottom() - tl_h - 10.0));
+                let bin_w = 250.0;
+                let insp_w = (body.width() * 0.26).clamp(340.0, 440.0);
+                let bin = Rect::from_min_max(top.min, Pos2::new(top.left() + bin_w, top.bottom()));
+                let insp = Rect::from_min_max(Pos2::new(top.right() - insp_w, top.top()), top.max);
+                let pv = Rect::from_min_max(Pos2::new(bin.right() + 10.0, top.top()), Pos2::new(insp.left() - 10.0, top.bottom()));
+                let tl = Rect::from_min_max(Pos2::new(body.left(), top.bottom() + 10.0), body.max);
+                let t0 = Instant::now();
+                self.adv.poll();
+                if self.adv.pending_export.is_some() && !self.adv.rev_pending() {
+                    let f = self.adv.pending_export.take().flatten();
+                    self.adv_export(f);
+                }
+                self.bin(ui, bin);
+                let t1 = Instant::now();
+                self.adv_viewer(ui, pv);
+                let t2 = Instant::now();
+                self.adv_inspector(ui, insp);
+                let t3 = Instant::now();
+                self.adv_bottom(ui, tl);
+                let t4 = Instant::now();
+                if crate::log_on() {
+                    eprintln!("PANELS bin {:.1} viewer {:.1} insp {:.1} bottom {:.1} ms", (t1 - t0).as_secs_f32() * 1e3, (t2 - t1).as_secs_f32() * 1e3, (t3 - t2).as_secs_f32() * 1e3, (t4 - t3).as_secs_f32() * 1e3);
+                }
+                let (down, typing) = (ctx.input(|i| i.pointer.any_down()), ctx.egui_wants_keyboard_input());
+                self.adv.track_changes(down, typing);
+                if let Some((s, ok)) = self.adv.toast.take() {
+                    self.toast = Some((s, Instant::now(), ok));
+                }
+            }
             Mode::Gif => {
                 let mut g = std::mem::take(&mut self.gif);
                 let msg = g.ui(ui, body, &self.proj.media, &self.proj.clips, self.sel);
@@ -1168,12 +1345,16 @@ impl eframe::App for App {
                 format!("{name}  ·  {} {} · {}", n, prism_shell::i18n::clips(n), fmt_time(self.proj.duration(), false))
             }
             Mode::Gif => t!("สตูดิโอ GIF").to_string(),
+            Mode::Adv => {
+                let name = self.proj_path.as_ref().and_then(|p| p.file_stem()).map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| t!("โปรเจกต์ใหม่").to_string());
+                format!("{name}  ·  {}", t!("ขั้นสูง"))
+            }
         };
         let mut mode = self.mode;
         let mut act = 0;
-        self.shell.center_reserve = 200.0;
+        self.shell.center_reserve = 290.0;
         self.shell.titlebar(ui, tb, &crumb, |ui| {
-            if mode == Mode::Edit {
+            if mode == Mode::Edit || mode == Mode::Adv {
                 if pill(ui, Some("upload"), t!("ส่งออก"), Kind::Primary).on_hover_text("Ctrl+E").clicked() {
                     act = 1;
                 }
@@ -1190,16 +1371,29 @@ impl eframe::App for App {
         });
         // mode switch: fixed in the middle of the title bar, never moves when the mode changes
         {
-            let labels = [t!("ตัดต่อวิดีโอ"), t!("สตูดิโอ GIF")];
+            let labels = [t!("ตัดต่อวิดีโอ"), t!("ขั้นสูง"), t!("สตูดิโอ GIF")];
             let r = self.shell.slot.unwrap_or_else(|| Rect::from_center_size(tb.center(), Vec2::new(self.shell.center_reserve, 34.0)));
             let mut cu = ui.new_child(egui::UiBuilder::new().max_rect(r).layout(egui::Layout::left_to_right(egui::Align::Center)));
-            let mut idx = if mode == Mode::Edit { 0 } else { 1 };
+            let mut idx = match mode {
+                Mode::Edit => 0,
+                Mode::Adv => 1,
+                Mode::Gif => 2,
+            };
             if tabs(&mut cu, &mut idx, &labels) {
-                mode = if idx == 0 { Mode::Edit } else { Mode::Gif };
+                mode = [Mode::Edit, Mode::Adv, Mode::Gif][idx.min(2)];
             }
         }
         if mode != self.mode {
             self.mode = mode;
+            if mode != Mode::Adv {
+                self.adv.stop();
+            }
+            // first visit of the advanced editor: bring the simple timeline along
+            if mode == Mode::Adv && !self.proj.clips.is_empty() && self.adv.p.tracks.iter().all(|t| t.clips.is_empty()) {
+                let p = adv::AdvState::from_simple(&self.proj);
+                self.adv.load(p);
+                self.toast(t!("นำคลิปจากโหมดตัดต่อวิดีโอมาให้แล้ว"));
+            }
             if mode == Mode::Gif && self.gif.src.is_none() {
                 if let Some(c) = self.sel.and_then(|i| self.proj.clips.get(i)) {
                     if c.media.has_video {
@@ -1209,6 +1403,7 @@ impl eframe::App for App {
             }
         }
         match act {
+            1 if self.mode == Mode::Adv => self.adv_export(None),
             1 => {
                 self.tab = 5;
                 self.start_export();
@@ -1237,6 +1432,24 @@ impl eframe::App for App {
             }
         }
         // finished background jobs
+        let adone = self.adv.matte_job.lock().unwrap().done.take();
+        if let Some(r) = adone {
+            match r {
+                Ok(p) => {
+                    if let Some(c) = self.adv.matte_clip.and_then(|id| self.adv.p.clip_mut(id)) {
+                        c.key.matte = Some(p);
+                        c.key.matte_in = c.inp;
+                        c.key.matte_out = c.out;
+                    }
+                    self.toast(t!("ลบพื้นหลังด้วย AI เสร็จแล้ว"));
+                }
+                Err(e) if e == "cancel" => self.toast_err(t!("ยกเลิกแล้ว")),
+                Err(e) => self.toast_err(format!("{} {e}", t!("ลบพื้นหลังไม่สำเร็จ:"))),
+            }
+        }
+        if self.adv.job.lock().unwrap().running || self.adv.matte_job.lock().unwrap().running {
+            ctx.request_repaint_after(Duration::from_millis(250));
+        }
         let done = self.matte_job.lock().unwrap().done.take();
         if let Some(r) = done {
             match r {
@@ -1267,7 +1480,10 @@ impl eframe::App for App {
                 c.texts.push(TextOv { text: "สวัสดี Prism".into(), ..Default::default() });
                 c.fade_in = 0.5;
                 c.key.mode = KeyMode::Chroma;
-                c.key.color = [0, 255, 0];
+                // auto-detect like the UI does (synchronous: test hook only)
+                let (w, h) = (320u32, 180u32);
+                c.key.color = media::grab_vf(&c.media.path, c.inp + 1.0, false, "", w, h).and_then(|px| media::detect_screen(&px, w, h)).unwrap_or([0, 255, 0]);
+                eprintln!("TEST key colour {:?}", c.key.color);
                 c.key.bg = if std::env::var("PRISM_BG_T").is_ok() { Bg::Transparent } else { Bg::Color([255, 220, 240]) };
                 self.playhead = 4.0;
                 self.split_at_playhead();
@@ -1295,6 +1511,8 @@ impl eframe::App for App {
                 self.sel = Some(0);
             }
         }
+        self.adv_test(&ctx);
+        self.test_shot(&ctx);
         let mut flush = || {};
         self.shell.keys_sheet(&ctx);
         self.shell.about(&ctx, &mut flush);
@@ -1304,6 +1522,8 @@ impl eframe::App for App {
             settings::save("studio-export.json", &self.proj.export);
             self.job.lock().unwrap().cancel = true;
             self.matte_job.lock().unwrap().cancel = true;
+            self.adv.job.lock().unwrap().cancel = true;
+            self.adv.stop();
         }
         let _ = ViewportCommand::Focus;
     }
@@ -1312,5 +1532,169 @@ impl eframe::App for App {
 fn main() -> eframe::Result {
     settings::install_crash_log("Prism Studio");
     let opts = native_options("Prism Studio", Some(egui::IconData { rgba: include_bytes!("../assets/icon64.rgba").to_vec(), width: 64, height: 64 }));
-    eframe::run_native("Prism Studio", opts, Box::new(|cc| Ok(Box::new(App::new(cc)))))
+    eframe::run_native("Prism Studio", opts, Box::new(|cc| {
+        Ok(Box::new(App::new(cc)))
+    }))
+}
+
+impl App {
+    /// Test hook: PRISM_SHOT=<file.png>[;<file2.png>…] with PRISM_SHOT_AT=<seconds>[;<seconds>…] — the app saves its
+    /// OWN window pixels (egui screenshot → ffmpeg PNG). Works even when the desktop is locked / asleep, where
+    /// PrintWindow returns a white picture, and never captures anything but this window (LESSONS #4).
+    fn test_shot(&mut self, ctx: &egui::Context) {
+        let Ok(files) = std::env::var("PRISM_SHOT") else { return };
+        let files: Vec<&str> = files.split(';').collect();
+        let ats: Vec<f32> = std::env::var("PRISM_SHOT_AT").unwrap_or_else(|_| "6".into()).split(';').filter_map(|s| s.parse().ok()).collect();
+        let k = self.shot_sent as usize;
+        if k < files.len() {
+            let at = ats.get(k).copied().unwrap_or(6.0 + k as f32 * 3.0);
+            if self.started.elapsed().as_secs_f32() >= at {
+                self.shot_sent += 1;
+                let f = files[k].to_string();
+                ctx.send_viewport_cmd(ViewportCommand::Screenshot(egui::ScreenshotCallback::new(move |img| {
+                    std::thread::spawn(move || save_png(&img, &f));
+                })));
+            }
+            ctx.request_repaint_after(Duration::from_millis(200));
+        }
+    }
+}
+
+/// RGBA image → PNG via ffmpeg (test screenshots)
+fn save_png(img: &egui::ColorImage, f: &str) {
+    let [w, h] = img.size;
+    let mut c = media::cmd(media::ffmpeg());
+    c.args(["-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgba", "-s", &format!("{w}x{h}"), "-i", "pipe:0", "-frames:v", "1", f]);
+    if let Ok(mut ch) = media::spawn(c.stdin(std::process::Stdio::piped())) {
+        if let Some(mut si) = ch.stdin.take() {
+            use std::io::Write;
+            let px: Vec<u8> = img.pixels.iter().flat_map(|p| p.to_srgba_unmultiplied()).collect();
+            let _ = si.write_all(&px);
+        }
+        let _ = ch.wait();
+    }
+    eprintln!("SHOT {f}");
+}
+
+impl App {
+    /// Test hook for the advanced editor: `--adv files… ` + PRISM_ADV_TEST=1 builds a demo timeline
+    /// (2 clips with a dissolve, keyframes, a title with a preset, colour, a mask), PRISM_ADV_T=<s> moves the
+    /// playhead, PRISM_ADV_TAB=<n> / PRISM_ADV_GRAPH=1 pick panels, PRISM_ADV_EXPORT=<file> exports once.
+    fn adv_test(&mut self, ctx: &egui::Context) {
+        if self.adv.auto_done || self.probing > 0 || std::env::var("PRISM_ADV_TEST").is_err() || self.proj.media.is_empty() {
+            return;
+        }
+        // wait until every file named on the command line is probed
+        let want = std::env::args().skip(1).filter(|a| !a.starts_with("--")).count();
+        if self.proj.media.len() < want {
+            return;
+        }
+        eprintln!("ADV TEST building demo from {} files", self.proj.media.len());
+        self.adv.auto_done = true;
+        use adv::model::*;
+        let mut p = AdvProject::default();
+        let media: Vec<Media> = self.proj.media.clone();
+        let m0 = media[0].clone();
+        p.w = m0.w.max(16) & !1;
+        p.h = m0.h.max(16) & !1;
+        p.fps = if m0.fps > 1.0 && m0.fps < 121.0 { m0.fps } else { 30.0 };
+        let v1 = p.video_tracks().last().unwrap();
+        let v2 = p.video_tracks().next().unwrap();
+        let len0 = m0.dur.min(5.0);
+        let id = p.new_id();
+        let mut c0 = AClip { id, src: Src::Media(m0.clone()), start: 0.0, inp: 0.0, out: len0, ..Default::default() };
+        adv::presets::apply(&mut c0, adv::presets::Preset::KenBurns);
+        c0.anim_mut("rot").add_key(0.0, 0.0);
+        c0.anim_mut("rot").add_key(len0, 6.0);
+        p.tracks[v1].clips.push(c0);
+        if let Some(m1) = media.get(1).cloned() {
+            let id = p.new_id();
+            let mut c1 = AClip { id, src: Src::Media(m1.clone()), start: len0, inp: 0.0, out: m1.dur.min(4.0), trans_in: Some(Trans::default()), ..Default::default() };
+            c1.anim_mut("temp").v = 0.6;
+            c1.anim_mut("sat").v = 1.3;
+            c1.masks.push(Mask { shape: MaskShape::Ellipse, mode: MaskMode::Blur, on: true, ..Default::default() });
+            p.tracks[v1].clips.push(c1);
+        }
+        let id = p.new_id();
+        let mut tt = AClip { id, src: Src::Title(Title { text: "Prism Studio\nขั้นสูง".into(), size: 9.0, outline: 3.0, ..Default::default() }), start: 0.5, inp: 0.0, out: 3.0, ..Default::default() };
+        tt.anim_mut("y").v = 30.0;
+        adv::presets::apply(&mut tt, adv::presets::Preset::PopIn);
+        p.tracks[v2].clips.push(tt);
+        let variant = std::env::var("PRISM_ADV_VARIANT").unwrap_or_default();
+        if variant == "2" || variant == "3" {
+            // green screen keyed in the advanced editor, reversed + speed ramp, circle cut, Screen blend
+            let green = media.iter().find(|m| m.name().contains("green")).cloned().unwrap_or(m0.clone());
+            let other = media.iter().find(|m| m.path != green.path).cloned();
+            p.tracks[v1].clips.clear();
+            p.tracks[v2].clips.clear();
+            if variant == "3" {
+                p.bg = [0, 0, 0, 0];
+            } else if let Some(o) = other {
+                let id = p.new_id();
+                p.tracks[v1].clips.push(AClip { id, src: Src::Media(o.clone()), start: 0.0, inp: 0.0, out: o.dur.min(4.0), ..Default::default() });
+            }
+            let id = p.new_id();
+            let mut g = AClip { id, src: Src::Media(green.clone()), start: 0.0, inp: 0.5, out: green.dur.min(5.0), reverse: variant == "2", ..Default::default() };
+            g.key.mode = KeyMode::Chroma;
+            let (w, h) = (320u32, 180u32);
+            g.key.color = media::grab_vf(&green.path, 1.0, false, "", w, h).and_then(|px| media::detect_screen(&px, w, h)).unwrap_or([0, 255, 0]);
+            g.key.picked = true;
+            if variant == "2" {
+                let sp = g.anim_mut("speed");
+                sp.add_key(0.0, 100.0);
+                sp.add_key(1.5, 250.0);
+                g.masks.push(Mask { shape: MaskShape::Ellipse, mode: MaskMode::Cut, on: true, ..Default::default() });
+                g.anim_mut("m0.w").v = 70.0;
+                g.anim_mut("m0.h").v = 90.0;
+                g.anim_mut("m0.feather").v = 10.0;
+                g.blend = Blend::Screen;
+            } else {
+                adv::presets::apply(&mut g, adv::presets::Preset::SlideInLeft);
+            }
+            p.tracks[v2].clips.push(g);
+        }
+        self.adv.load(p);
+        let first = self.adv.p.tracks.iter().flat_map(|t| t.clips.iter()).next().map(|c| c.id);
+        self.adv.sel = first.into_iter().collect();
+        if let Ok(t) = std::env::var("PRISM_ADV_T") {
+            self.adv.playhead = t.parse().unwrap_or(0.0);
+        }
+        if let Ok(t) = std::env::var("PRISM_ADV_TAB") {
+            self.adv.tab = t.parse().unwrap_or(0);
+        }
+        if std::env::var("PRISM_ADV_GRAPH").is_ok() {
+            self.adv.bottom = 1;
+            self.adv.graph.fit_once = true;
+        }
+        if std::env::var("PRISM_ADV_PLAY").is_ok() {
+            self.adv.play();
+        }
+        if let Ok(f) = std::env::var("PRISM_ADV_EXPORT") {
+            let p = PathBuf::from(f);
+            let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("mp4").to_ascii_lowercase();
+            self.adv.p.export.fmt = match ext.as_str() { "gif" => Fmt::Gif, "webm" => Fmt::WebmAlpha, "mov" => Fmt::MovAlpha, "webp" => Fmt::Webp, "mp3" => Fmt::Mp3, _ => Fmt::Mp4 };
+            self.adv_export(Some(p));
+        }
+        let _ = ctx;
+    }
+}
+
+/// PRISM_ADV_LOG: how long each UI frame takes and the gap since the previous one
+struct UiTimer(Instant);
+impl Drop for UiTimer {
+    fn drop(&mut self) {
+        if crate::log_on() {
+            static LAST: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+            let mut l = LAST.lock().unwrap();
+            let gap = l.map(|p| self.0.duration_since(p).as_secs_f32() * 1e3).unwrap_or(0.0);
+            *l = Some(self.0);
+            eprintln!("UIFRAME work {:.1} ms gap {:.1} ms", self.0.elapsed().as_secs_f32() * 1e3, gap);
+        }
+    }
+}
+
+/// PRISM_ADV_LOG set? (read once)
+pub fn log_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("PRISM_ADV_LOG").is_ok())
 }

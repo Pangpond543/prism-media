@@ -24,8 +24,73 @@ pub struct Target {
     pub fill: bool,
 }
 
+/// Colour-difference keyer — the method pro keyers use: a pixel is "screen" when its dominant channel
+/// (green for a green screen) is higher than BOTH other channels, i.e. alpha follows G − max(R, B).
+/// Neutral colours (black, grey, white), skin and yellow have G − max(R, B) ≤ 0 and stay solid; the
+/// old `chromakey` measured UV distance only and keyed all of them out with a real (not pure) green.
+/// max() is built from two colorchannelmixer passes joined by blend=lighten (all native, fast).
+/// A grey/white/black key colour uses a luma key instead. Input/output pads are unlabeled; `salt` keeps
+/// the inner labels unique inside a bigger graph.
+pub fn key_filters(k: &Key, salt: &str) -> Vec<String> {
+    let ch = k.color.map(|v| v as f32 / 255.0);
+    let (r, g, b) = (ch[0], ch[1], ch[2]);
+    let (dom, o1, o2) = if g >= r && g >= b {
+        (1, 0, 2)
+    } else if b >= r {
+        (2, 0, 1)
+    } else {
+        (0, 1, 2)
+    };
+    let s_k = ch[dom] - ch[o1].max(ch[o2]);
+    let tol = k.tol.clamp(0.0, 1.0);
+    let soft = k.soft.clamp(0.0, 1.0);
+    if s_k < 0.08 {
+        let y = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        return vec!["format=yuva444p".into(), format!("lumakey=threshold={y:.3}:tolerance={:.3}:softness={:.3}", 0.02 + tol * 0.4, 0.01 + soft * 0.3)];
+    }
+    let full = s_k * (1.0 - tol * 0.9); // spill at/above this → fully transparent
+    let sw = (s_k * soft).max(0.015); // width of the soft edge below it
+    let kk = 1.0 / sw;
+    // a = 0.5 + 0.5·other − 0.5·dominant  (never leaves 0..1, colorchannelmixer limits coefficients to ±2)
+    let coef = |other: usize| {
+        let mut c = [0.0f32; 3];
+        c[other] = 0.5;
+        c[dom] = -0.5;
+        format!("colorchannelmixer=ar={}:ag={}:ab={}:aa=0.5", c[0], c[1], c[2])
+    };
+    // after blend: val = 255·(0.5 − 0.5·spill) → alpha = clip(k·(full − spill))
+    let lut = format!("clip({kk:.4}*({:.4}+2*val),0,255)", 255.0 * (full - 1.0));
+    let mut v = vec![
+        format!("format=gbrap,split[ka{salt}][kb{salt}];[ka{salt}]{}[kp{salt}];[kb{salt}]{}[kq{salt}];[kp{salt}][kq{salt}]blend=all_mode=lighten", coef(o1), coef(o2)),
+        "format=rgba".into(),
+        format!("lutrgb=a='{lut}'"),
+    ];
+    if k.despill && dom != 0 && k.spill > 0.01 {
+        v.push(format!("despill=type={}:mix={:.2}", if dom == 1 { "green" } else { "blue" }, k.spill.clamp(0.0, 1.0)));
+    }
+    // pin an alpha format: later filters (eq, hue…) would otherwise be free to negotiate one without alpha
+    v.push("format=yuva444p".into());
+    v
+}
+
+/// Preview-only switches for `clip_chain`.
+#[derive(Clone, Copy, Default, PartialEq)]
+pub struct Pv {
+    /// crop tab: show the whole uncropped, unrotated frame
+    pub skip_crop: bool,
+    /// show the key as black (removed) / white (kept)
+    pub matte: bool,
+    /// eyedropper: show the original screen colour
+    pub no_key: bool,
+}
+
 /// Geometry + colour + key + text chain for one clip. `t = None` → preview (no scaling / speed).
 pub fn clip_chain(c: &Clip, t: Option<&Target>, skip_crop: bool) -> Vec<String> {
+    clip_chain_pv(c, t, Pv { skip_crop, ..Default::default() })
+}
+
+pub fn clip_chain_pv(c: &Clip, t: Option<&Target>, pv: Pv) -> Vec<String> {
+    let skip_crop = pv.skip_crop;
     let mut f: Vec<String> = vec![];
     let export = t.is_some();
     if export && c.reverse && !c.media.is_image {
@@ -49,6 +114,30 @@ pub fn clip_chain(c: &Clip, t: Option<&Target>, skip_crop: bool) -> Vec<String> 
         }
     }
     let k = &c.color;
+    // denoise drops the alpha channel, and a cleaner picture keys better → before the key
+    let ai = c.key.mode == KeyMode::Ai && c.key.matte.is_some();
+    if k.denoise > 0.05 {
+        if ai {
+            // the AI matte file carries alpha, which hqdn3d would drop
+            let s = c.id;
+            f.push(format!("split[dna{s}][dnb{s}];[dnb{s}]alphaextract[dnm{s}];[dna{s}]format=yuv444p,hqdn3d={:.2}[dnc{s}];[dnc{s}][dnm{s}]alphamerge", k.denoise));
+        } else {
+            f.push(format!("hqdn3d={:.2}", k.denoise));
+        }
+    }
+    if ai && pv.matte {
+        f.push("alphaextract".into());
+        return f;
+    }
+    // key the ORIGINAL colours: grading first changed the screen colour and broke the key
+    let keyed = c.key.mode == KeyMode::Chroma && !pv.no_key;
+    if keyed {
+        f.extend(key_filters(&c.key, &c.id.to_string()));
+        if pv.matte {
+            f.push("alphaextract".into());
+            return f;
+        }
+    }
     if (k.bright, k.contrast, k.sat, k.gamma) != (0.0, 1.0, 1.0, 1.0) {
         f.push(format!("eq=brightness={:.3}:contrast={:.3}:saturation={:.3}:gamma={:.3}", k.bright, k.contrast, k.sat, k.gamma));
     }
@@ -68,9 +157,6 @@ pub fn clip_chain(c: &Clip, t: Option<&Target>, skip_crop: bool) -> Vec<String> 
     if k.invert {
         f.push("negate".into());
     }
-    if k.denoise > 0.05 {
-        f.push(format!("hqdn3d={:.2}", k.denoise));
-    }
     if k.blur > 0.05 {
         f.push(format!("gblur=sigma={:.2}", k.blur));
     }
@@ -78,14 +164,13 @@ pub fn clip_chain(c: &Clip, t: Option<&Target>, skip_crop: bool) -> Vec<String> 
         f.push(format!("unsharp=5:5:{:.2}:5:5:0", k.sharpen));
     }
     if k.vignette > 0.01 {
-        f.push(format!("vignette=angle={:.3}", 0.15 + k.vignette * 1.1));
-    }
-    if c.key.mode == KeyMode::Chroma {
-        f.push("format=yuva420p".into());
-        f.push(format!("chromakey=color={}:similarity={:.3}:blend={:.3}", hex(c.key.color), c.key.similarity.max(0.01), c.key.blend));
-        if c.key.despill {
-            let g = c.key.color[1] as i32 - c.key.color[2] as i32;
-            f.push(format!("despill=type={}", if g >= 0 { "green" } else { "blue" }));
+        let vg = format!("vignette=angle={:.3}", 0.15 + k.vignette * 1.1);
+        if c.key.active() {
+            // vignette drops alpha: darken the colour planes, then put the key's alpha back
+            let s = c.id;
+            f.push(format!("split[vga{s}][vgb{s}];[vgb{s}]alphaextract[vgm{s}];[vga{s}]format=yuv444p,{vg}[vgc{s}];[vgc{s}][vgm{s}]alphamerge"));
+        } else {
+            f.push(vg);
         }
     }
     if let Some(t) = t {
@@ -153,9 +238,42 @@ pub fn clip_chain(c: &Clip, t: Option<&Target>, skip_crop: bool) -> Vec<String> 
 }
 
 /// mpv `vf` value for live preview of one clip.
-pub fn preview_vf(c: &Clip, skip_crop: bool) -> String {
-    let f = clip_chain(c, None, skip_crop);
-    if f.is_empty() { String::new() } else { format!("lavfi=[{}]", f.join(",")) }
+/// The new background (blurred original / picture) is composited here too, so the preview shows what
+/// the export will look like (1.0.x showed only a checkerboard for those).
+pub fn preview_vf(c: &Clip, pv: Pv) -> String {
+    let g = preview_graph(c, pv);
+    // %len% quoting: the graph has [labels] and quotes that would end mpv's [ … ] quoting early
+    if g.is_empty() { String::new() } else { format!("lavfi=%{}%{}", g.len(), g) }
+}
+
+pub fn preview_graph(c: &Clip, pv: Pv) -> String {
+    let f = clip_chain_pv(c, None, pv).join(",");
+    if pv.matte || pv.no_key || !c.key.active() {
+        return f;
+    }
+    let s = c.id;
+    match &c.key.bg {
+        Bg::Blur => {
+            let mut plain = c.clone();
+            plain.key.mode = KeyMode::None;
+            plain.texts.clear();
+            let pf = clip_chain_pv(&plain, None, pv).join(",");
+            let pf = if pf.is_empty() { "null".to_string() } else { pf };
+            let ff = if f.is_empty() { "null".to_string() } else { f };
+            format!("split[pk{s}][po{s}];[po{s}]{pf},boxblur=20:2[pb{s}];[pk{s}]{ff}[pf{s}];[pb{s}][pf{s}]overlay=format=auto")
+        }
+        Bg::Image(img) if img.exists() => {
+            let (w, h) = if pv.skip_crop { (c.media.w.max(2), c.media.h.max(2)) } else { c.out_size() };
+            // the picture is a single frame at pts 0; overlay repeats it (eof_action=repeat) for every video frame.
+            // f → picture on top of it → f again on top = f over the picture
+            let ff = if f.is_empty() { "null".to_string() } else { f };
+            format!(
+                "{ff},split[pf1{s}][pf2{s}];movie={},scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},setsar=1[pbg{s}];[pf1{s}][pbg{s}]overlay=format=auto[px{s}];[px{s}][pf2{s}]overlay=format=auto",
+                esc_path(img)
+            )
+        }
+        _ => f,
+    }
 }
 
 /// (file to read video from, in, out) — swaps in the AI matte when present.

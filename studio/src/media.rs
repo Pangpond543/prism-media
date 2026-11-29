@@ -191,6 +191,73 @@ pub fn grab(path: &Path, t: f64, w: u32, h: u32, still: bool) -> Option<Vec<u8>>
     (buf.len() == (w * h * 4) as usize).then_some(buf)
 }
 
+/// Grab one RGBA frame at `t` through a filter chain (geometry only, for colour picking) at w×h.
+pub fn grab_vf(path: &Path, t: f64, still: bool, vf: &str, w: u32, h: u32) -> Option<Vec<u8>> {
+    let mut c = cmd(ffmpeg());
+    c.args(["-v", "error", "-nostdin"]);
+    if !still {
+        c.args(["-ss", &format!("{:.3}", t.max(0.0))]);
+    }
+    let chain = if vf.is_empty() { format!("scale={w}:{h}:flags=area") } else { format!("{vf},scale={w}:{h}:flags=area") };
+    c.arg("-i").arg(path).args(["-frames:v", "1", "-vf", &chain, "-f", "rawvideo", "-pix_fmt", "rgba", "pipe:1"]);
+    let mut ch = spawn(c.stdout(Stdio::piped()).stderr(Stdio::null())).ok()?;
+    let mut buf = Vec::with_capacity((w * h * 4) as usize);
+    ch.stdout.take()?.read_to_end(&mut buf).ok()?;
+    let _ = ch.wait();
+    (buf.len() == (w * h * 4) as usize).then_some(buf)
+}
+
+/// Average colour of a (2r+1)² block around (x, y) of an RGBA image.
+pub fn avg_rgb(px: &[u8], w: u32, h: u32, x: u32, y: u32, r: u32) -> [u8; 3] {
+    let (mut s, mut n) = ([0u64; 3], 0u64);
+    for yy in y.saturating_sub(r)..(y + r + 1).min(h) {
+        for xx in x.saturating_sub(r)..(x + r + 1).min(w) {
+            let i = ((yy * w + xx) * 4) as usize;
+            for k in 0..3 {
+                s[k] += px[i + k] as u64;
+            }
+            n += 1;
+        }
+    }
+    let n = n.max(1);
+    [(s[0] / n) as u8, (s[1] / n) as u8, (s[2] / n) as u8]
+}
+
+/// Find the screen colour of a green/blue-screen frame: the most common strongly coloured hue, weighted
+/// towards the frame edges (the screen fills the edges, the subject the middle). None = no clear screen.
+pub fn detect_screen(px: &[u8], w: u32, h: u32) -> Option<[u8; 3]> {
+    // buckets by dominant channel: R, G, B
+    let mut sum = [[0u64; 3]; 3];
+    let mut cnt = [0u64; 3];
+    let mut total = 0u64;
+    for y in 0..h {
+        for x in 0..w {
+            let i = ((y * w + x) * 4) as usize;
+            let c = [px[i] as i32, px[i + 1] as i32, px[i + 2] as i32];
+            total += 1;
+            let mx = c[0].max(c[1]).max(c[2]);
+            let d = if c[1] == mx { 1 } else if c[2] == mx { 2 } else { 0 };
+            let others = (0..3).filter(|k| *k != d).map(|k| c[k]).max().unwrap_or(0);
+            if mx - others < 35 || mx < 50 {
+                continue;
+            }
+            let edge = x < w / 5 || x >= w - w / 5 || y < h / 6 || y >= h - h / 6;
+            let wgt = if edge { 3 } else { 1 };
+            for k in 0..3 {
+                sum[d][k] += c[k] as u64 * wgt;
+            }
+            cnt[d] += wgt;
+        }
+    }
+    // a screen is green or blue; red only if it clearly dominates
+    let best = (0..3).max_by_key(|d| cnt[*d] * if *d == 0 { 1 } else { 2 })?;
+    if cnt[best] < total / 6 {
+        return None;
+    }
+    let n = cnt[best];
+    Some([(sum[best][0] / n) as u8, (sum[best][1] / n) as u8, (sum[best][2] / n) as u8])
+}
+
 /// Write the bundled UI font to temp so ffmpeg drawtext can use it.
 pub fn font_file() -> PathBuf {
     let p = std::env::temp_dir().join("prism-studio-font.ttf");

@@ -23,5 +23,9 @@ prism-media/                 Cargo workspace: shell, player, studio
     render.rs                one filter graph for both mpv preview and FFmpeg export
     media.rs                 ffmpeg/ffprobe helpers, work_dir = %TEMP%\prism-studio
     matte.rs                 RVM ONNX background removal
-    gif.rs                   GIF studio
+    gif.rs                   GIF studio (join files, stickers baked by `Baked`, frame drag, undo, zoom)
+    adv/                     advanced editor: model.rs (tracks, clips, params table), anim.rs (keyframes, bézier easing),
+                             decode.rs (ffmpeg video/audio decoders, titles, reversed copies, waveform peaks),
+                             grade.rs (colour, LUT, effects, masks), engine.rs (layers, transitions, compositor, preview thread),
+                             audio.rs (mixer + waveOut), export.rs, presets.rs, ui_timeline / ui_graph / ui_viewer / ui_inspector
 ```
